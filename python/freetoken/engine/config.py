@@ -93,6 +93,8 @@ class EngineConfig:
     speculative_depth: int | None = None
     speculative_eagle_topk: int | None = None
     speculative_num_draft_tokens: int | None = None
+    speculative_tree_strategy: str = "draft"
+    speculative_preverify_branch_threshold: float = 0.5
     speculative_draft_method: str = "auto"
     speculative_draft_model: str | None = None
     speculative_graph: str | None = None

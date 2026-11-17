@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import torch
 
 
@@ -19,9 +21,18 @@ def resolve_tree_shape(config, depth):
 
 def resolve_speculative_config(config):
     put = lambda name, value: object.__setattr__(config, name, value)
+    strategy = config.speculative_tree_strategy
+    if strategy not in ("draft", "preverify_margin"):
+        raise ValueError("speculative_tree_strategy must be draft or preverify_margin")
+    margin_tree = strategy == "preverify_margin"
+    if margin_tree and config.speculative_mode != "three_level_gpu":
+        raise ValueError("preverify_margin trees require speculative_mode=three_level_gpu")
+    threshold = config.speculative_preverify_branch_threshold
+    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not math.isfinite(threshold) or threshold < 0:
+        raise ValueError("speculative_preverify_branch_threshold must be finite and nonnegative")
     if config.speculative_eagle_topk is None:
         mtp = config.speculative_algorithm == "mtp" or config.speculative_mode == "three_level_gpu"
-        put("speculative_eagle_topk", 2 if mtp else 1)
+        put("speculative_eagle_topk", 2 if mtp and not margin_tree else 1)
     if config.gpu_memory_budget_bytes is not None and config.gpu_memory_budget_bytes <= 0:
         raise ValueError("gpu_memory_budget_bytes must be positive")
     if type(config.speculative_preverify_token_map) is not bool:
@@ -57,7 +68,22 @@ def resolve_speculative_config(config):
         raise ValueError("speculative_depth must be between 1 and 8")
     put("speculative_depth", depth)
     put("speculative_mtp_depth", depth)
-    topk, nodes = resolve_tree_shape(config, depth)
+    if margin_tree:
+        from .speculative_window import three_level_max_rows
+
+        if config.speculative_eagle_topk != 1:
+            raise ValueError("preverify_margin trees require speculative_eagle_topk=1; Draft does not branch")
+        if type(config.speculative_max_loops) is not int or config.speculative_max_loops < 1:
+            raise ValueError("speculative_max_loops must be positive")
+        topk = 1
+        nodes = config.speculative_num_draft_tokens
+        if nodes is None:
+            nodes = config.speculative_submit_tokens or three_level_max_rows(
+                depth, config.speculative_max_loops, config.speculative_skip_last_preverify)
+        if type(nodes) is not int or not 2 <= nodes <= config.max_seq_len:
+            raise ValueError("the Pre-Verify tree node budget must be between 2 and max_seq_len")
+    else:
+        topk, nodes = resolve_tree_shape(config, depth)
     put("speculative_num_draft_tokens", nodes)
     h, legacy_h = config.speculative_preverify_top_h, config.speculative_preverify_top_k
     if h is not None and legacy_h is not None and h != legacy_h:
@@ -67,6 +93,11 @@ def resolve_speculative_config(config):
     put("speculative_preverify_top_k", h)
     if config.tp_info.size != 1 or config.dtype != torch.bfloat16 or config.page_size != 1:
         raise ValueError("three_level_gpu requires TP1, BF16 and page_size=1")
+    if margin_tree:
+        from freetoken.kvcache.linear_state_pool import ssm_state_dtype
+
+        if ssm_state_dtype() != torch.float32:
+            raise ValueError("Pre-Verify margin trees require fp32 recurrent states")
     from .baseline_sd import is_online_sd
     online = is_online_sd(config)
     if type(config.max_running_req) is not int or config.max_running_req < 1:
@@ -96,6 +127,8 @@ def resolve_speculative_config(config):
         raise ValueError("speculative_graph must be eager or full")
     if graph == "full" and (config.cuda_graph_max_bs == 0 or config.cuda_graph_bs == []):
         raise ValueError("full graphs conflict with disabled CUDA graphs")
+    if margin_tree and graph == "full" and widths is not None and widths != [nodes]:
+        raise ValueError("preverify_margin captures only the maximum node width; omit speculative_graph_widths")
     put("speculative_graph", graph)
     put("speculative_graph_implementation", "full" if graph == "full" else "reference")
     put("speculative_expert_scheduler", "gpu")

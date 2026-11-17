@@ -165,8 +165,9 @@ def test_private_verify_commit_matches_sequential_decode(count, graph_mode, ssm_
 
 
 @cuda
-def test_batched_tree_state_commits_truncated_paths_into_distinct_slots():
-    from types import SimpleNamespace
+@pytest.mark.parametrize("graphs", [False, True])
+def test_batched_tree_state_commits_truncated_paths_into_distinct_slots(graphs):
+    from freetoken.core import Req
     from freetoken.distributed import set_tp_info, try_get_tp_info
     from freetoken.engine.speculative_tree import TreeProposal, tree_paths
     from freetoken.kernel.causal_conv1d import causal_conv1d_decode
@@ -195,18 +196,45 @@ def test_batched_tree_state_commits_truncated_paths_into_distinct_slots():
     parents = torch.tensor([-1, 0, 0, 1, 2, 4, 5], device=device)
     paths, depths = tree_paths(parents, 4)
     tree = TreeProposal(torch.tensor(0, device=device), torch.arange(6, device=device), parents, paths, depths)
-    state = _BatchedTreeState(pool, [SimpleNamespace(table_idx=2, linear_slot_idx=2),
-                                    SimpleNamespace(table_idx=0, linear_slot_idx=0)], [tree, tree])
+    indices = torch.tensor([1, 1], dtype=torch.int32, device=device) if graphs else None
+    reqs = [Req(torch.zeros(1, dtype=torch.int32), slot, 0, 1, slot, None, None) for slot in (2, 0)]
+    state = _BatchedTreeState(pool, reqs, [tree, tree], cache_indices=indices)
     raw = torch.randn(14, 256, device=device, dtype=torch.bfloat16)
     a, b = [torch.randn(14, 4, device=device, dtype=torch.bfloat16) for _ in range(2)]
     before_ssm, before_conv = pool.recurrent_states.clone(), pool.conv_states.clone()
-    state.verify_layer(layer, raw, a, b)
     accepted = torch.tensor([[0, 2, 4, 5, 6, 6, 6], [0, 1, 3, 3, 3, 3, 3]], device=device)
-    state.stage_commit(accepted)
+    committer = state
+    if graphs:
+        from types import SimpleNamespace
+        from freetoken.engine.preverify_tree_graph import PreverifyTreeGraphs, _TreeCommit
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            state.verify_layer(layer, raw, a, b)
+            captured = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(captured, stream=stream):
+                actual = state.verify_layer(layer, raw, a, b)
+        torch.cuda.current_stream().wait_stream(stream)
+        owner = PreverifyTreeGraphs(SimpleNamespace(limit=7,
+            engine=SimpleNamespace(device=device, stream=stream),
+            runner=SimpleNamespace(graph_captures={}, graph_replays={})))
+        committer = _TreeCommit(owner, state, 2, 7)
+        reqs.reverse()
+        indices.copy_(torch.tensor([r.table_idx for r in reqs], dtype=torch.int32, device=device))
+        for path in (accepted.flip(0), accepted):
+            captured.replay()
+            committer.stage_commit(path)
+        expected = _BatchedTreeState(pool, reqs, [tree, tree])
+        torch.testing.assert_close(actual, expected.verify_layer(layer, raw, a, b), atol=0, rtol=0)
+    else:
+        state.verify_layer(layer, raw, a, b)
+    committer.stage_commit(accepted)
     assert torch.equal(pool.recurrent_states, before_ssm) and torch.equal(pool.conv_states, before_conv)
     # Stop processing can truncate different requests at different positions.
-    pool.commit_verify([2, 0], [4, 1])
-    for i, (slot, count) in enumerate([(2, 4), (0, 1)]):
+    pool.commit_verify([r.table_idx for r in reqs], [4, 1])
+    for i, (req, count) in enumerate(zip(reqs, [4, 1])):
+        slot = req.table_idx
         idx = torch.tensor([slot], device=device, dtype=torch.int32)
         for row in accepted[i, :count].tolist():
             row += i * 7

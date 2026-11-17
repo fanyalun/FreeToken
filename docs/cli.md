@@ -107,8 +107,25 @@ See [models.md](models.md#moe-strategies) for what each strategy does, [performa
 | `--speculative-draft-model-path`, `--spec-draft-model` | the target checkpoint | Where the draft weights load from. A Qwen3.8-Flash-Next target also takes a Strata MTP pack (a GGUF that keeps the checkpoint's `mtp.*` tensors under their HF names), and a Qwen3.8-Flash-Next GGUF target needs one; a Qwen3.5 / Qwen3.6 GGUF target drafts from its own `nextn` MTP block (the block llama.cpp keeps after the last decoder layer), or from an `mtp-*.gguf` sidecar of the same model (unsloth's `MTP/` releases) given here; for `mtp`, a separate checkpoint folder is an HF-target option, read with the target's quantization config, and a GGUF target refuses a folder draft. `dflash` requires it: the DFlash 2 draft checkpoint (bf16 safetensors with its `config.json`), whose `target_layer_ids`, `num_target_layers`, hidden size and vocabulary must match the target |
 | `--speculative-token-map`, `--spec-token-map` | off | `mtp` only. A file of distinct little-endian int32 token ids (`python scripts/make_token_map.py MODEL` writes one): the draft computes its logits over those LM head rows alone, from a copy made at startup whose size is logged. That VRAM comes out of the expert cache when `--moe-cache-auto` sizes it (the default for hybrid and offload without a cache size), and out of the KV cache otherwise. The target still verifies over the whole vocabulary, so the output distribution does not depend on the file, only the acceptance rate does. A tied or block-FP8 LM head is refused |
 | `--speculative-preverify-token-map` | off | With `--speculative-mode three_level_gpu` and a token map, Pre-Verify shares the Draft head's selected vocabulary rows. Prefill and Full Verify retain the full vocabulary. Applies to online chain and tree execution. |
+| `--speculative-tree-strategy` | `draft` | `draft` branches in ordinary MTP Draft generation. `preverify_margin` requires `three_level_gpu`: Draft stays greedy per leaf, and Pre-Verify adds a top-2 branch when its logit margin is small. |
+| `--speculative-preverify-branch-threshold` | `0.5` | With `preverify_margin`, branch when `top1_logit - top2_logit < threshold`. The value must be finite and nonnegative; zero disables branching. |
+
+For `preverify_margin`, `--speculative-num-draft-tokens` bounds the whole provisional
+tree, including its anchor. The primary path is retained; other branches rank by
+cumulative Pre-Verify probability. Later loops continue the surviving leaves.
+This strategy requires FP32 recurrent states. `--speculative-graph full` (the default)
+captures only the maximum node width, with request batch buckets and padding for
+intermediate concurrency. Draft and Reconcile share fixed-capacity MTP graphs.
+Use `--speculative-graph eager` to disable these graphs.
 
 Speculative decoding needs `--tp 1` and runs without overlap scheduling; targets with sliding-window or DSV4 window-tier KV are refused at startup. `mtp` refuses an FTW checkpoint as the draft source, since FTW drops the `mtp.*` tensors, and a Qwen3.5 / Qwen3.6 GGUF converted without its MTP layer (llama.cpp `--no-mtp`) when no `mtp-*.gguf` sidecar is given: such a trunk has no draft of its own to read, while a `--no-mtp` trunk plus a sidecar works (the trunk config's shapes, the sidecar's weights).
+
+Qwen3.5 / Qwen3.6 tree MTP uses CUDA Graphs at the configured maximum node width
+(`--speculative-num-draft-tokens`, including the anchor), with the batch sizes
+selected by `--cuda-graph-max-bs` or `--cuda-graph-bs`. Short output limits reuse
+that width. Set `--cuda-graph-max-bs 0` for eager execution. In three-level decoding,
+`preverify_margin` supports full graphs; trees that branch in Draft still require
+`--speculative-graph eager`.
 
 `dflash` keeps the draft's context in a per-request ring of the draft's sliding window (2048 positions for the released drafts) and, on a hybrid GDN target, in a window on the GDN state slots, so a prefix-cache hit restores it with the GDN snapshot; the window adds `(window + 64) x hidden` activation-dtype bytes to every GDN slot (`/v1/cache/status` counts them). A target without GDN layers needs `--cache-type naive`. Quantized drafts and DFlash v1 drafts are refused. With sampling, the drafts are drawn from the draft's own distribution over its top-16 candidates and verified by rejection sampling against the target's distribution, so the output distribution is the target's.
 
@@ -240,11 +257,21 @@ Measures host-RAM vs PCIe bandwidth with the real cpu/offload MoE kernels and wr
 row per MoE layer kind, which `ft serve --moe-strategy hybrid --moe-hybrid-max-fetch -1` reads
 to split each layer's misses.
 
-BF16 rows also include GPU MoE timings at two fixed widths and empty/single-expert
-copy latency. Three-level decoding uses these measurements to estimate prefetch
-budgets without searching quotas or calibrating each batch width. Older rows still
-provide Hybrid bandwidth splits; re-run this command once to enable automatic
-prefetch from the new probes.
+BF16 rows also include GPU MoE timings at the maximum Pre-Verify and Full Verify
+widths and empty/single-expert copy latency. Match serving with
+`--max-running-requests` (default 1), `--speculative-depth` (3),
+`--speculative-max-loops` (4), and `--speculative-skip-last-preverify` when used.
+The defaults measure 4/17 rows; four requests measure 16/68 rows. Intermediate
+widths are not scanned. Three-level prefetch requires an exact maximum-width
+measurement for each phase; old probes still provide Hybrid bandwidth splits.
+
+The same `--max-running-requests` sets one representative batch for the CPU MoE
+and CPU/PCIe overlap bandwidth probes. MTP and three-level execution share this
+bandwidth split; speculative execution widths are not scanned on the CPU.
+This extends the upstream bs=1 bandwidth method, without timing GPU/CPU handshake
+or result merging. Use separate `-o` profiles for concurrency comparisons, since
+each run replaces the CPU bandwidths, and select the matching file through
+`FREETOKEN_BENCHBW_PATH` when serving.
 
 - One profile per GPU, at `~/.cache/freetoken/benchbw/<gpu-uuid>.json`; a profile from other
   hardware or another profile version is ignored.
@@ -252,6 +279,8 @@ prefetch from the new probes.
   threads; a layer without an exact row keeps a fetch cap of 1. Bench with the same
   `--cpu-threads` as the server's `--moe-cpu-threads`.
 - Each run replaces the rows it benched and keeps the others.
+- Maximum-width GPU timings for other concurrency settings are retained; a repeat
+  measurement replaces only the widths measured in that run.
 - What to measure: `--model` (checkpoint paths or presets), `--dtype`, `--formats`, `--isa`.
 - `--threshold` (default 2.0) sets each row's `recommended`: hybrid when CPU bandwidth beats
   PCIe by that factor.

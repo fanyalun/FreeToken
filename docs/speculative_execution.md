@@ -38,7 +38,8 @@ For ordinary MTP, add:
 
 ```sh
 --speculative-algorithm mtp --speculative-num-steps 3 \
---speculative-eagle-topk 4 --speculative-num-draft-tokens 8
+--speculative-eagle-topk 4 --speculative-num-draft-tokens 8 \
+--max-running-requests 8 --cuda-graph-max-bs 8
 ```
 
 For three-level MTP, add:
@@ -59,13 +60,17 @@ Rejected sibling states are discarded. In three-level mode the selected path
 joins the provisional window, and Full Verify remains the final authority.
 The optional last round without Pre-Verify retains its chain proposal.
 
-Tree execution currently uses eager Triton attention, TP1 and page size 1 on
-Qwen3.5/3.6. Ordinary MTP batches both draft beams and target verification and supports the existing
+Tree execution uses Triton attention, TP1 and page size 1 on
+Qwen3.5/3.6. Ordinary MTP captures the complete draft tree and target verification
+at the configured maximum node width for each CUDA Graph batch size. Short output
+limits reuse that width; request reordering and padding update the page-table rows,
+ancestry and recurrent-state slots before replay. Set `--cuda-graph-max-bs 0` to
+use eager execution. Ordinary MTP batches both draft beams and target verification and supports the existing
 temperature/top-k/top-p sampler, including penalties computed only along each
 node's ancestry; it requires FP32 recurrent states. Draft beams use separate
 temporary KV arenas outside the target's pages. Three-level MTP retains its
-BF16, text-only, greedy and batched online constraints. CUDA Graphs remain
-available with K=1. This does not reproduce SGLang's complete scheduling,
+BF16, text-only, greedy and batched online constraints. Three-level trees still use
+eager execution; its CUDA Graphs require K=1. This does not reproduce SGLang's complete scheduling,
 graph execution, or speculative rejection sampler, so speedups must be measured
 on the intended workload.
 
@@ -83,7 +88,7 @@ checked output limits 1/2/5. These are functional checks, not a formal throughpu
 benchmark. In the short Offload runs, ordinary chain/tree MTP measured 16.94/8.01
 tokens/s and three-level chain/tree measured 5.59/6.26 tokens/s, including prefill.
 The tree settings were K=4, depth=3, eight nodes. Tree execution is not a general
-speedup at these settings; scheduling and graph optimization remain future work.
+speedup at these settings; these measurements predate ordinary tree CUDA Graphs.
 
 Strict AR token equality is not guaranteed across batch shapes. Ordinary K=1
 and the two-node tree matched all three AR samples; the eight-node tree differed
@@ -94,6 +99,60 @@ bitwise. Natural chain widths 1-4 produced one argmax difference, at a tied
 prediction, demonstrating batch-shape sensitivity in BF16. Hybrid arithmetic
 also changes token results. Commands, token arrays, diagnostics, and source
 snapshots are recorded in `/output/exports/mtp_tree_20261113/`.
+
+### Pre-Verify margin trees
+
+Three-level decoding has an opt-in tree strategy that keeps Draft greedy on every
+retained path and branches only at uncertain Pre-Verify predictions:
+
+```sh
+--speculative-mode three_level_gpu --speculative-tree-strategy preverify_margin \
+--speculative-depth 3 --speculative-max-loops 4 \
+--speculative-num-draft-tokens 17 --speculative-preverify-branch-threshold 0.5 \
+--speculative-graph full
+```
+
+The margin is `top1_logit - top2_logit`, before softmax. A margin strictly below
+the threshold retains a second child; equality does not branch. Draft generates
+one greedy continuation for each surviving nonterminal leaf in the next loop.
+`speculative_eagle_topk` defaults to 1 in this strategy, and larger values are
+rejected. With a token-map Pre-Verify head, the two candidates are mapped back to
+target token IDs before they enter the tree.
+
+`speculative_num_draft_tokens` bounds the entire provisional tree, including the
+pending anchor and every branch. Its default is the ordinary three-level window
+bound: `max_loops * (depth + 1) + 1`, or one less when skipping the last Pre-Verify.
+The primary top-1 path is protected. Other nodes rank by cumulative Pre-Verify log
+probability, with ancestors retained. Before another Draft round, lower-ranked
+branches are removed as needed to reserve at least one continuation per retained
+nonterminal leaf. Further Draft steps fit within the same node budget.
+
+Each Pre-Verify re-evaluates the retained tree from the canonical state at the
+window's start. Existing nodes retain their first Pre-Verify prediction and branch
+decision; only newly evaluated nodes can add another branch. It reads per-node
+ancestry without committing GDN or target KV to the request. MTP edge KV follows
+the shifted Draft positions and is remapped when
+nodes are pruned. Full Verify evaluates the whole surviving tree with the full
+Target and commits its selected path. Arrival-triggered verification, cancellation,
+EOS, short output limits and the optional last Draft-only round use the same
+request lifecycle. Both online scheduling and `Engine.generate_speculative` use
+this strategy.
+
+`speculative_graph="full"` captures Pre-Verify, Full Verify and GDN accepted-path
+preparation at the maximum node width. Request counts use power-of-two batch
+buckets, capped at `max_running_req`; intermediate counts pad to the next bucket.
+Draft and Reconcile share MTP graphs with capacity `bucket * node_budget` and
+pack their active edges into those rows. Graphs are captured on first use and
+reused across loops, tree shapes, output limits and request-slot changes. No
+graphs are added for smaller node widths. `speculative_graph_widths` must be
+omitted or contain only the maximum node budget.
+
+Topology, valid-node masks, page-table rows and GDN slots are staged before each
+replay. Padding writes to the dummy KV page and contributes no expert routes.
+Captured forwards leave canonical GDN state unchanged; the selected path is
+prepared into scratch and then committed with its actual accepted count. Branch
+selection, budget pruning and output stopping stay outside the graphs. Set
+`speculative_graph="eager"` for the reference execution path.
 
 ### Three-level runtime
 
@@ -154,8 +213,12 @@ reconciliation width of each stage. For a 17-row Full Verify window, all actual
 widths from 1 through 17 use the 17-row graph. No width configuration is needed.
 Request positions, page mappings and valid lengths remain replay inputs. Padded
 rows use the dummy KV page, have no MoE routes, and cannot be accepted or
-committed. Returned tensors are sliced back to the logical width. Draft steps
-remain width 1 and commit Graphs depend only on batch size and state pool.
+committed. Returned tensors are sliced back to the logical width. Consecutive
+Draft forwards are captured together in one maximum-depth graph per batch size,
+with width 1 per forward. Each request supplies its effective proposal width;
+inactive steps use the dummy KV page and state slot, and contribute no candidates.
+The first candidate comes from the saved seed. Proposals needing no further Draft
+forward bypass the graph. Commit Graphs depend only on batch size and state pool.
 
 An explicit `--speculative-graph-widths` list overrides the maximum-only default.
 Each stage adds its own maximum and ignores entries above that maximum. The list
@@ -241,9 +304,20 @@ capture behavior.
 | `speculative_preverify_token_map` | `False`; opt in to sharing the Draft token map with Pre-Verify. |
 
 Prefetch quotas default to automatic estimates from the same `ft bench bw`
-profile used by Hybrid. The BF16 probe measures GPU MoE at two fixed widths
-(1 and 16 rows), plus empty and single-expert copy latency. CPU and PCIe overlap
-bandwidths remain the Hybrid inputs. No per-width scan or separate profile is used.
+profile used by Hybrid. The BF16 probe measures only the maximum flattened
+Pre-Verify and Full Verify widths, plus empty and single-expert copy latency.
+With depth 3 and four loops, one request measures 4/17 rows and four requests
+measure 16/68 rows. Run `ft bench bw --model <checkpoint> --max-running-requests 4`
+with the serving depth and loop settings. CPU and PCIe overlap bandwidths remain
+the Hybrid inputs. The same concurrency flag sets one CPU probe batch, shared by
+MTP and three-level execution; intermediate execution widths are not scanned.
+The CPU probe retains the upstream direct executor timing, so GPU/CPU handshake
+and result merging are not included in its bandwidth estimate.
+
+Each phase uses its exact maximum-width timing, scaled by its effective expert
+route count. Missing maximum-width measurements disable automatic prefetch for
+that phase instead of extrapolating from another width. Older probes still serve
+Hybrid bandwidth splitting but need recalibration for prefetch.
 
 Each layer computes its prefetch budget on the GPU from the estimated remaining
 GPU/CPU work, demand copies already issued, and the destination expert's copy
@@ -321,7 +395,7 @@ The 32 GiB value is an explicit example budget. Keep it, the resolved expert slo
 count, KV capacity, and runtime reserve in any comparison's record. Switching to
 `moe_strategy="hybrid"` enables Hybrid expert execution. Prepare its bandwidth profile
 with `ft bench bw --model /path/to/model` using the intended CPU worker count.
-Increasing concurrency reuses that profile without scanning new batch widths. Switching
+Changing concurrency requires measuring the new maximum widths. Switching
 to `speculative_graph="full"` selects the dedicated Graph family. Recreate the
 Engine in a new process when changing these settings.
 
@@ -332,8 +406,9 @@ route filter first. The three-level path retains grouped CPU execution, cache
 protection, prefetch and its dedicated CUDA Graphs, without startup window-cost
 calibration.
 
-Run `ft bench bw --model /path/to/model --cpu-threads 23 --gpu 0` with the same CPU
-worker count as inference. Profiles are stored under
+Run `ft bench bw --model /path/to/model --cpu-threads 23 --gpu 0
+--max-running-requests 4` with the same CPU worker count and concurrency as
+inference. Profiles are stored under
 `$XDG_CACHE_HOME/freetoken/benchbw/<gpu-uuid>.json` (default `~/.cache`). Set
 `FREETOKEN_BENCHBW_PATH` to select a shared persistent profile when an experiment
 uses a separate cache directory. The old `speculative_hybrid_profile` option and

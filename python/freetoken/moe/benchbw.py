@@ -13,8 +13,11 @@ Two layers of measurement:
     contending for host DRAM) -- those two achieved bandwidths set the hybrid backend's
     per-step fetch split (``bench_profile.fetch_fraction``).
 
-BF16 rows also record two fixed GPU MoE probes and small-copy latency for
-three-level prefetch. These probes do not depend on the serving batch limit.
+BF16 rows also record GPU MoE probes at the maximum Pre-Verify and Full Verify
+widths, plus small-copy latency for three-level prefetch. Match the serving
+concurrency, draft depth and loop count when calibrating.
+CPU MoE and CPU/PCIe overlap probes use one batch at the serving concurrency,
+shared by ordinary MTP and three-level speculation without a width sweep.
 
 The rule, per (workload, format): recommend ``hybrid`` when the CPU MoE kernel
 bandwidth exceeds ``threshold`` x the PCIe gather bandwidth (default 2x), otherwise
@@ -524,18 +527,20 @@ def measure_pcie_gather_bw(fmt: str, wl: Workload, device: torch.device, iters: 
 
 
 @torch.inference_mode()
-def measure_gpu_moe(wl: Workload, device: torch.device) -> dict:
-    """Two fixed BF16 decode probes; runtime interpolates route work without a width scan."""
+def measure_gpu_moe(wl: Workload, device: torch.device, max_rows: tuple[int, ...] = (4, 17)) -> dict:
+    """Measure only the maximum flattened row count of each verification phase."""
     from freetoken.moe.fused import _THREE_LEVEL_DECODE, fused_experts_decode_impl
 
     h, inter, topk = wl.hidden, wl.inter, wl.top_k
     experts = min(wl.experts, max(topk, 32))
     gate = torch.randn(experts, 2 * inter, h, device=device, dtype=torch.bfloat16) * 0.01
     down = torch.randn(experts, h, inter, device=device, dtype=torch.bfloat16) * 0.01
-    times = []
+    widths, times = sorted(set(max_rows)), []
+    if not widths or any(type(width) is not int or width <= 0 for width in widths):
+        raise ValueError("GPU MoE maximum rows must be positive integers")
     token = _THREE_LEVEL_DECODE.set(True)
     try:
-        for rows in (1, 16):
+        for rows in widths:
             x = torch.randn(rows, h, device=device, dtype=torch.bfloat16)
             ids = (torch.arange(rows * topk, device=device, dtype=torch.int32) % experts).view(rows, topk)
             weights = torch.full((rows, topk), 1 / topk, device=device, dtype=torch.float32)
@@ -557,10 +562,11 @@ def measure_gpu_moe(wl: Workload, device: torch.device) -> dict:
             times.append(statistics.median(samples))
     finally:
         _THREE_LEVEL_DECODE.reset(token)
-    return dict(version=1, rows=[1, 16], us=times, method="bf16_grouped_decode")
+    return dict(version=2, rows=widths, us=times, method="bf16_grouped_decode_max_width")
 
 
-def _build_cpu_moe_executor(fmt: str, wl: Workload, banks: dict, num_threads: int, E: int):
+def _build_cpu_moe_executor(fmt: str, wl: Workload, banks: dict, num_threads: int, E: int,
+                            *, batch_size: int = 1):
     """A production ``CpuMoeExecutor`` over synthetic banks (via a minimal cache stand-in)."""
     from freetoken.moe.cpu_executor import CpuMoeExecutor
 
@@ -572,26 +578,26 @@ def _build_cpu_moe_executor(fmt: str, wl: Workload, banks: dict, num_threads: in
     )
     return CpuMoeExecutor(
         cache, top_k=wl.top_k, activation=wl.activation,
-        apply_router_weight_on_input=False, num_threads=num_threads, max_tokens=1,
+        apply_router_weight_on_input=False, num_threads=num_threads, max_tokens=batch_size,
         device=torch.device("cuda"), swiglu_alpha=wl.swiglu_alpha,
         swiglu_limit=wl.swiglu_limit, layer_formats=[(fmt, wl.format_options(fmt))] * cache.num_layers,
     )
 
 
 def _cpu_moe_step_fns(ex, wl: Workload, E: int):
-    """``(set_ids, run)`` closures for bs=1 decode steps on a constructed executor.
+    """``(set_ids, run)`` closures for fixed-batch decode steps on an executor.
 
     ``set_ids(i)`` routes step ``i`` to a rotating id window so consecutive steps touch
     disjoint experts (working set >> LLC) -- the DRAM-bound regime hybrid decode actually
     runs in; ``run()`` executes one step (releases the GIL inside the extension)."""
-    bs, top_k = 1, wl.top_k
+    bs, top_k = ex.max_tokens, wl.top_k
     io = ex._io
     io["x"].copy_(torch.randn(bs, wl.hidden, dtype=torch.bfloat16) * 0.1)
     io["w"].copy_(torch.rand(bs, top_k, dtype=torch.float32))
-    base = torch.arange(top_k, dtype=torch.int32)
+    base = torch.arange(bs * top_k, dtype=torch.int32)
 
     def set_ids(i: int) -> None:
-        io["ids"].copy_((((i * top_k) + base) % E).view(bs, top_k))
+        io["ids"].copy_((((i * bs * top_k) + base) % E).view(bs, top_k))
 
     def run() -> None:
         ex._ext.run(0, bs)
@@ -600,7 +606,7 @@ def _cpu_moe_step_fns(ex, wl: Workload, E: int):
 
 
 def _time_cpu_moe(ex, wl: Workload, eb: int, E: int, iters: int) -> float:
-    """bs=1 CPU MoE decode bandwidth (GB/s) for a constructed executor, median-timed."""
+    """Fixed-batch CPU MoE bandwidth (GB/s), median-timed."""
     set_ids, run = _cpu_moe_step_fns(ex, wl, E)
     warmup = 8
     for i in range(warmup):
@@ -613,12 +619,12 @@ def _time_cpu_moe(ex, wl: Workload, eb: int, E: int, iters: int) -> float:
         run()
         samples.append(time.perf_counter() - t0)
     ms = statistics.median(samples) * 1e3
-    return (wl.top_k * eb) / (ms / 1e3) / 1e9
+    return (ex.max_tokens * wl.top_k * eb) / (ms / 1e3) / 1e9
 
 
 def measure_cpu_moe_bw(fmt: str, wl: Workload, iters: int = 64, num_threads: int = 0,
-                       isas: list[str] | None = None) -> dict:
-    """Real CPU MoE GEMV bandwidth (GB/s) at bs=1, reading experts from pinned host banks.
+                       isas: list[str] | None = None, *, batch_size: int = 1) -> dict:
+    """Real CPU MoE bandwidth (GB/s) at one batch size, reading pinned host banks.
 
     ``bw_gbs``/``isa`` are ALWAYS the kernel's auto-picked (best supported) tier -- what
     production actually runs -- so the recommendation never depends on a restricted ``--isa``
@@ -633,7 +639,7 @@ def measure_cpu_moe_bw(fmt: str, wl: Workload, iters: int = 64, num_threads: int
 
     def run(isa: str | None) -> tuple[str, float, list[int]]:
         with _forced_isa(isa):
-            ex = _build_cpu_moe_executor(fmt, wl, banks, num_threads, E)
+            ex = _build_cpu_moe_executor(fmt, wl, banks, num_threads, E, batch_size=batch_size)
         bw = round(_time_cpu_moe(ex, wl, eb, E, iters), 2)
         label, cores = ex.isa, list(ex.core_ids)
         del ex
@@ -649,7 +655,7 @@ def measure_cpu_moe_bw(fmt: str, wl: Workload, iters: int = 64, num_threads: int
 
 
 def measure_overlap_bw(fmt: str, wl: Workload, device: torch.device,
-                       num_threads: int = 0, seconds: float = 2.0) -> dict:
+                       num_threads: int = 0, seconds: float = 2.0, *, batch_size: int = 1) -> dict:
     """Concurrent achieved bandwidths (GB/s): the CPU MoE GEMV and the PCIe gather running
     at the same time -- the contention regime hybrid decode's overlap actually lives in.
 
@@ -660,7 +666,7 @@ def measure_overlap_bw(fmt: str, wl: Workload, device: torch.device,
     backend its bandwidth-matched fetch split: fetched : cpu-computed = pcie_ov : cpu_ov.
 
     Both sides hammer their own pinned banks flat out for ``seconds`` from a shared
-    barrier: a worker thread loops bs=1 CPU decode steps (``run`` releases the GIL)
+    barrier: a worker thread loops fixed-batch CPU steps (``run`` releases the GIL)
     while the main thread loops full-layer ``copy_missing`` gathers (synchronized per copy
     so the DMA is really in flight, not just enqueued). Each side reports bytes / its own
     elapsed; the two windows differ by at most one CPU step + one gather.
@@ -668,7 +674,8 @@ def measure_overlap_bw(fmt: str, wl: Workload, device: torch.device,
     H, I, opts = wl.hidden, wl.inter, wl.format_options(fmt)
     eb = _expert_bytes(fmt, H, I, opts)
     E = _synth_experts(wl.experts, eb)
-    ex = _build_cpu_moe_executor(fmt, wl, _cpu_moe_bank_sources(fmt, H, I, E, opts), num_threads, E)
+    ex = _build_cpu_moe_executor(fmt, wl, _cpu_moe_bank_sources(fmt, H, I, E, opts), num_threads, E,
+                                 batch_size=batch_size)
     set_ids, run_step = _cpu_moe_step_fns(ex, wl, E)
     cache, gather_bytes = _build_gather_rig(fmt, wl, device)
 
@@ -690,7 +697,7 @@ def measure_overlap_bw(fmt: str, wl: Workload, device: torch.device,
             set_ids(8 + steps)
             run_step()
             steps += 1
-        cpu_out["gbs"] = steps * wl.top_k * eb / (time.perf_counter() - t0) / 1e9
+        cpu_out["gbs"] = steps * batch_size * wl.top_k * eb / (time.perf_counter() - t0) / 1e9
 
     worker = threading.Thread(target=cpu_side)
     worker.start()
@@ -722,13 +729,15 @@ def _note(entry: dict, msg: str) -> None:
 
 def _bench_format(fmt: str, wl: Workload, device: torch.device, threshold: float,
                   cpu_threads: int, cpu_iters: int, pcie_iters: int,
-                  isas: list[str] | None = None) -> dict:
+                  isas: list[str] | None = None, gpu_moe_rows: tuple[int, ...] = (4, 17),
+                  cpu_batch_size: int = 1) -> dict:
     """Per (workload, format): real PCIe gather + real CPU MoE GEMV + hybrid/offload verdict.
 
     Expected degradations (extension not built, OOM, JIT failure) are caught per bench so
     one format can't kill the run; an unexpected exception is left to propagate.
     """
     entry: dict = {
+        "cpu_moe_batch_size": cpu_batch_size,
         "cpu_moe_gbs": None, "cpu_moe_isa": None,
         "cpu_cores": None, "isa_sweep": None, "pcie_gather_gbs": None,
         "cpu_moe_overlap_gbs": None, "pcie_gather_overlap_gbs": None,
@@ -749,7 +758,7 @@ def _bench_format(fmt: str, wl: Workload, device: torch.device, threshold: float
 
     if fmt == "bf16":
         try:
-            entry["gpu_moe"] = measure_gpu_moe(wl, device)
+            entry["gpu_moe"] = measure_gpu_moe(wl, device, gpu_moe_rows)
         except (ImportError, RuntimeError) as e:
             _note(entry, f"GPU MoE prefetch probe unavailable ({e})")
         finally:
@@ -759,7 +768,8 @@ def _bench_format(fmt: str, wl: Workload, device: torch.device, threshold: float
         _note(entry, f"CPU MoE has no {fmt} weight path; hybrid unavailable")
     else:
         try:
-            c = measure_cpu_moe_bw(fmt, wl, cpu_iters, cpu_threads, isas=isas)
+            c = measure_cpu_moe_bw(fmt, wl, cpu_iters, cpu_threads, isas=isas,
+                                   batch_size=cpu_batch_size)
             entry["cpu_moe_gbs"] = c["bw_gbs"]  # auto/best tier (what production runs)
             entry["cpu_moe_isa"] = c["isa"]
             entry["cpu_cores"] = c["cores"]
@@ -788,7 +798,7 @@ def _bench_format(fmt: str, wl: Workload, device: torch.device, threshold: float
         # pair sets the hybrid backend's fetch split (bench_profile.fetch_fraction); the
         # hybrid-vs-offload verdict above stays on the standalone numbers.
         try:
-            o = measure_overlap_bw(fmt, wl, device, cpu_threads)
+            o = measure_overlap_bw(fmt, wl, device, cpu_threads, batch_size=cpu_batch_size)
             entry["cpu_moe_overlap_gbs"] = round(o["cpu_gbs"], 2)
             entry["pcie_gather_overlap_gbs"] = round(o["pcie_gbs"], 2)
         except (ImportError, RuntimeError) as e:
@@ -882,6 +892,18 @@ def _merge_previous(result: dict, path: str) -> None:
         old = prev_rows.get(key)
         if isinstance(old, dict) and isinstance(old.get("sources"), list):
             row["sources"] = sorted(set(old["sources"]) | set(row["sources"]))
+        before = old.get("gpu_moe") if isinstance(old, dict) else None
+        current = row.get("gpu_moe")
+        if (isinstance(before, dict) and isinstance(current, dict)
+                and before.get("version") == current.get("version") == 2
+                and before.get("method") == current.get("method")):
+            widths, times = before.get("rows", []), before.get("us", [])
+            if (len(widths) == len(times) and all(type(width) is int and width > 0 for width in widths)
+                    and all(isinstance(value, (int, float)) and math.isfinite(value) and value > 0 for value in times)):
+                samples = dict(zip(widths, times))
+                samples.update(zip(current["rows"], current["us"]))
+                current["rows"] = sorted(samples)
+                current["us"] = [samples[width] for width in current["rows"]]
         rows[key] = row
     result["layer_kinds"] = rows
 
@@ -910,6 +932,8 @@ def run_benchbw(
     kernel_cpu_iters: int = 64,
     kernel_pcie_iters: int = 20,
     checkpoints: tuple[str, ...] = (),
+    gpu_moe_rows: tuple[int, ...] = (4, 17),
+    cpu_batch_size: int = 1,
 ) -> dict:
     from freetoken.moe.bench_profile import layer_kind_key
     from freetoken.moe.cpu_executor import _format_label
@@ -979,7 +1003,8 @@ def run_benchbw(
             label = f"{_format_label(fmt, opts)} {hidden}x{inter} top{top_k}"
             _prog(label)
             logger.info(f"benchbw: {label} real kernels ...")
-            entry = _bench_format(fmt, wl, device, threshold, cpu_threads, kernel_cpu_iters, kernel_pcie_iters, isas)
+            entry = _bench_format(fmt, wl, device, threshold, cpu_threads, kernel_cpu_iters,
+                                  kernel_pcie_iters, isas, gpu_moe_rows, cpu_batch_size)
             done += 1
             if not entry["cpu_cores"]:
                 logger.warning(f"benchbw: no CPU MoE result for {label}, so no row: {entry['note']}")
@@ -1039,6 +1064,7 @@ def _print_kernels(kernels: dict, iw: int) -> None:
         ratio = f"{cpu_g / pcie_g:.2f}x" if cpu_g is not None and pcie_g else "—"
         print(f"    {disp:<8} {eb:>9} {_gbs(e['cpu_moe_gbs'])} {_gbs(e['pcie_gather_gbs'])} "
               f"{ratio:>9}  {e['recommended']}")
+        print(f"       CPU and overlap probe batch: {e.get('cpu_moe_batch_size', 1)}")
         c_ov, p_ov = e.get("cpu_moe_overlap_gbs"), e.get("pcie_gather_overlap_gbs")
         if c_ov and p_ov:
             print(f"       overlapped: CPU-MoE {c_ov:.1f} + PCIe {p_ov:.1f} GB/s "
@@ -1182,6 +1208,14 @@ def main(argv: list[str] | None = None, prog: str = "ft bench bw") -> int:
                    help="CPU MoE decode steps to time")
     p.add_argument("--kernel-pcie-iters", type=_positive_int, default=20,
                    help="fast_index_copy gather passes to time")
+    p.add_argument("--max-running-requests", type=_positive_int, default=1,
+                   help="CPU/PCIe probe batch and serving concurrency for GPU maximum widths (default: 1)")
+    p.add_argument("--speculative-depth", type=int, choices=range(1, 9), default=3,
+                   help="Chain draft depth for maximum-width probes (default: 3)")
+    p.add_argument("--speculative-max-loops", type=_positive_int, default=4,
+                   help="Three-level loop count for maximum-width probes (default: 4)")
+    p.add_argument("--speculative-skip-last-preverify", action="store_true",
+                   help="Match serving without Pre-Verify in the last loop")
     ns = p.parse_args(argv)
 
     # same as ft serve --gpu: resolve, then bind by UUID at CUDA init
@@ -1198,6 +1232,11 @@ def main(argv: list[str] | None = None, prog: str = "ft bench bw") -> int:
     if not ns.model and not dtypes:
         dtypes = tuple(DTYPE_WORKLOADS)
 
+    from freetoken.engine.speculative_window import three_level_max_rows
+    gpu_moe_rows = (ns.max_running_requests * (ns.speculative_depth + 1),
+                    ns.max_running_requests * three_level_max_rows(
+                        ns.speculative_depth, ns.speculative_max_loops, ns.speculative_skip_last_preverify))
+
     try:
         result = run_benchbw(
             out_path=ns.out, threshold=ns.threshold, device_index=device_index, models=models,
@@ -1205,6 +1244,8 @@ def main(argv: list[str] | None = None, prog: str = "ft bench bw") -> int:
             cpu_iters=ns.cpu_iters, pcie_bytes=ns.pcie_mib << 20, pcie_iters=ns.pcie_iters,
             kernel_cpu_iters=ns.kernel_cpu_iters, kernel_pcie_iters=ns.kernel_pcie_iters,
             checkpoints=checkpoints,
+            gpu_moe_rows=gpu_moe_rows,
+            cpu_batch_size=ns.max_running_requests,
         )
     except (RuntimeError, OSError) as e:
         print(f"error: {e}")

@@ -36,23 +36,34 @@ def test_tree_sampling_penalties_exclude_siblings_and_count_repeated_ancestors()
 
 @pytest.mark.parametrize("budget", [2, 7])
 @pytest.mark.parametrize("bs", [1, 3])
-def test_mtp_tree_keeps_unexpanded_children_and_uses_cumulative_probability(budget, bs):
+@pytest.mark.parametrize("graphs", [False, pytest.param(True, marks=cuda)])
+def test_mtp_tree_keeps_unexpanded_children_and_uses_cumulative_probability(budget, bs, graphs):
+    from contextlib import nullcontext
     from freetoken.engine.speculative_tree import build_mtp_tree, build_mtp_trees
 
-    probability = torch.tensor([[0.6, 0.3, 0.1], [0.5, 0.4, 0.1], [0.7, 0.2, 0.1]])
+    device = torch.device("cuda" if graphs else "cpu")
+    probability = torch.tensor([[0.6, 0.3, 0.1], [0.5, 0.4, 0.1], [0.7, 0.2, 0.1]], device=device)
     visited = []
 
     def forward(ids, hidden, paths, depths, slots):
-        visited.append(ids.tolist())
+        visited.append(ids)
         return ids[:, None].long()
 
-    hidden = torch.arange(bs)[:, None]
-    if bs == 1:
-        actual = [build_mtp_tree(torch.tensor(2), hidden, 3, 2, budget,
-                   lambda h: probability[h[:, 0]].log(), lambda t: t, forward)]
-    else:
-        actual = build_mtp_trees(torch.full((bs,), 2), hidden, 3, 2, budget,
-                   lambda h: probability[h[:, 0]].log(), lambda t: t, forward)
+    hidden = torch.arange(bs, device=device)[:, None]
+    anchors = torch.full((bs,), 2, device=device)
+    graph = torch.cuda.CUDAGraph() if graphs else None
+    for capture in (False, True) if graphs else (False,):
+        visited.clear()
+        with torch.cuda.graph(graph) if capture else nullcontext():
+            if bs == 1:
+                actual = [build_mtp_tree(anchors[0], hidden, 3, 2, budget,
+                           lambda h: probability[h[:, 0]].log(), lambda t: t, forward)]
+            else:
+                actual = build_mtp_trees(anchors, hidden, 3, 2, budget,
+                           lambda h: probability[h[:, 0]].log(), lambda t: t, forward)
+    if graphs:
+        graph.replay()
+    probability = probability.cpu()
     for request, tree in enumerate(actual):
         # Independent scalar beam search with all children retained for pruning.
         nodes = [(2, -1, 1.0)]
@@ -113,6 +124,94 @@ def test_tree_budget_keeps_ancestors_when_path_scores_tie():
     assert result.tokens.tolist() == [0, 1, 2, 4]
     assert result.parents.tolist() == [-1, 0, 0, 1, 3]
     assert result.paths[-1].tolist() == [0, 1, 3, 4]
+
+
+def test_preverify_margin_tree_extends_alternative_in_the_next_loop():
+    from freetoken.engine.preverify_tree import PreverifyTreeWindow
+    from freetoken.engine.speculative import VerifyResult
+    from freetoken.engine.speculative_tree import greedy_tree_commit
+
+    window = PreverifyTreeWindow(0, 0, 12, 20)
+    first = window.append_draft(0, 10)
+    window.append_draft(first, 20)
+    window.select([[10, 11, 0.49, -0.8, -1.29],
+                   [20, 21, 0.5, -0.5, -1.0],
+                   [30, 31, 0.1, -0.8, -0.9]])
+    prefixes = {tuple(window.nodes[i].token for i in window.path(n)) for n in window.leaves()}
+    assert prefixes == {(0, 10, 20, 30), (0, 11), (0, 10, 20, 31)}
+    for leaf in window.leaves():
+        window.append_draft(leaf, window.nodes[leaf].token + 1)
+    rows = []
+    for node in window.nodes:
+        next_token = {0: 10, 10: 20, 20: 30}.get(node.token, node.token + 1)
+        rows.append([next_token, 11 if node.token == 0 else 99,
+                     0.49 if node.token == 0 else 1.0, -0.8, -1.29 if node.token == 0 else -1.8])
+    window.select(rows)
+    prefixes = {tuple(window.nodes[i].token for i in window.path(n)) for n in window.leaves()}
+    assert (0, 11, 12, 13) in prefixes
+    assert (0, 10, 20, 31, 32, 33) in prefixes
+    assert (0, 10, 20, 30, 31, 32) in prefixes
+    tree = window.proposal(torch.device("cpu"), len(window.nodes))
+    predictions = torch.tensor([11 if n.token == 0 else n.token + 1 for n in window.nodes])
+    commit, path = greedy_tree_commit(tree, VerifyResult(predictions, predictions[:, None]), remaining=20)
+    assert commit.tokens[:commit.input_count].tolist() == [11, 12, 13, 14]
+    assert [window.nodes[i].token for i in path[:commit.input_count]] == [0, 11, 12, 13]
+
+
+@pytest.mark.parametrize("limit, expected", [(4, {(0,), (0, 10), (0, 10, 20), (0, 10, 20, 30)}),
+                                           (5, {(0,), (0, 10), (0, 11), (0, 10, 20), (0, 10, 20, 30)})])
+def test_preverify_margin_budget_preserves_primary_and_ranks_whole_paths(limit, expected):
+    from freetoken.engine.preverify_tree import PreverifyTreeWindow
+
+    window = PreverifyTreeWindow(0, 0, limit, 20)
+    first = window.append_draft(0, 10)
+    window.append_draft(first, 20)
+    window.select([[10, 11, 0.1, -0.8, -0.9],
+                   [20, 21, 0.1, -0.8, -0.9],
+                   [30, 31, 0.1, -0.8, -0.9]])
+    paths = {tuple(window.nodes[i].token for i in window.path(n)) for n in range(len(window.nodes))}
+    assert paths == expected
+    assert tuple(window.nodes[i].token for i in window.path(window.primary)) == (0, 10, 20, 30)
+
+
+def test_preverify_tree_draft_extends_retained_leaves_and_relocates_mtp_kv():
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from freetoken.core import Context, Req
+    from freetoken.distributed import set_tp_info, try_get_tp_info
+    from freetoken.engine.preverify_tree import PreverifyTreeRuntime, PreverifyTreeWindow
+    from freetoken.kvcache.mha_pool import MHAKVCache
+
+    if try_get_tp_info() is None:
+        set_tp_info(rank=0, size=1)
+    device = torch.device("cpu")
+    kv = MHAKVCache(1, 2, 1, 65, 1, torch.float32, device)
+    kv._kv_buffer.copy_(torch.arange(kv._kv_buffer.numel()).reshape_as(kv._kv_buffer))
+    before = kv._kv_buffer.clone()
+    table = torch.arange(64, dtype=torch.int32).reshape(2, 32).flip(1).contiguous()
+    req = Req(torch.zeros(3, dtype=torch.int32), 0, 2, 20, 0, None, None)
+    engine = SimpleNamespace(device=device, ctx=Context(page_size=1), page_table=table, kv_cache=kv,
+        config=SimpleNamespace(speculative_num_draft_tokens=8, speculative_depth=2, speculative_reference_math=False),
+        model=SimpleNamespace(forward_host_ctx=lambda *args: nullcontext()),
+        mtp=SimpleNamespace(forward=lambda ids, hidden: ids.float()[:, None],
+                            greedy=lambda hidden: hidden[:, 0].to(torch.int32) + 1, map_tokens=lambda ids: ids))
+    runtime = PreverifyTreeRuntime(SimpleNamespace(engine=engine, runner=None))
+    window = PreverifyTreeWindow(0, 2, 8, 20, threshold=5.0)
+    child = window.append_draft(0, 10)
+    window.append_draft(child, 20)
+    window.select([[10, 11, 4.99, -0.01, -5.0], [20, 21, 10.0, -0.00005, -10.00005],
+                   [30, 31, 0.1, -0.8, -0.9]])
+    for i, node in enumerate(window.nodes):
+        window.mtp_hidden[i] = torch.tensor([[node.token]], dtype=torch.float32)
+        window.seeds[i] = torch.tensor([node.token + 1], dtype=torch.int32)
+    runtime.draft([req], [window])
+    paths = {tuple(window.nodes[i].token for i in window.path(leaf)) for leaf in window.leaves()}
+    assert paths == {(0, 10, 20, 30, 31, 32), (0, 10, 20, 31, 32)}
+    assert window.secondary_draft_rows == 1
+    assert len(window.nodes) == 8
+    assert torch.equal(kv._kv_buffer[:, :-1], before[:, :-1])
+    torch.testing.assert_close(kv._kv_buffer[:, -1:, table[0, 2:7].long()],
+                               before[:, -1:, table[0, torch.tensor([2, 3, 5, 6, 7])].long()], rtol=0, atol=0)
 
 
 def _sampler(device, vocab=VOCAB):

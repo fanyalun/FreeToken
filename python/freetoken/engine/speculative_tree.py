@@ -38,7 +38,7 @@ def select_tree(anchor, tokens, parents, scores, budget, max_depth):
     # the earlier ancestor when FP32 multiplication rounds both scores equally.
     selected = torch.argsort(scores, descending=True, stable=True)[:budget - 1].sort().values
     remap = torch.full((scores.numel() + 1,), -1, dtype=torch.long, device=scores.device)
-    remap[0] = 0
+    remap[:1].zero_()
     remap[selected + 1] = torch.arange(1, selected.numel() + 1, device=scores.device)
     selected_parents = torch.cat((parents.new_full((1,), -1), remap[parents[selected]]))
     paths, depths = tree_paths(selected_parents, max_depth)
@@ -218,3 +218,33 @@ class MTPTreeRuntime:
         experts = runner.three_level.experts
         experts.select_tree_path(path, commit.input_count, n)
         return commit.tokens, hidden.index_select(0, path), commit
+
+
+def accept_batched_trees(engine, reqs, trees, predictions, hidden, state, starts, limits, eos_ids):
+    from .speculative import VerifyResult
+
+    paths, output, counts, accepted, terminal = [], [], [], [], []
+    width = predictions.shape[1]
+    for i, (req, tree, limit) in enumerate(zip(reqs, trees, limits)):
+        commit, path = greedy_tree_commit(tree, VerifyResult(predictions[i], hidden[i]),
+            remaining=limit, eos_ids=() if req.sampling_params.ignore_eos else eos_ids)
+        paths.append(torch.cat((path, path[-1:].expand(width - path.numel()))))
+        output.append(torch.cat((commit.tokens, commit.tokens[-1:].expand(width - commit.tokens.numel()))))
+        counts.append(commit.input_count)
+        accepted.append(commit.accepted_drafts)
+        terminal.append(commit.terminal)
+    paths = torch.stack(paths)
+    if state is not None:
+        state.stage_commit(paths)
+    locations = torch.stack([engine.page_table[r.table_idx, start:start + width]
+                             for r, start in zip(reqs, starts)])
+    source = locations.gather(1, paths).flatten().long()
+    target = locations.flatten().long()
+    kv = engine.kv_cache._kv_buffer[:, :-1]
+    kv[:, :, target] = kv.index_select(2, source)
+    hidden = hidden.gather(1, paths[:, :, None].expand_as(hidden))
+    tokens = torch.stack(output)
+    controls = torch.stack((torch.stack(counts), torch.stack(accepted), torch.stack(terminal)), 1)
+    host = torch.cat((tokens, controls), 1).cpu().tolist()
+    return tokens, hidden, [r[:r[-3]] for r in host], [r[-3] for r in host], [
+        r[-2] for r in host], [bool(r[-1]) for r in host], paths

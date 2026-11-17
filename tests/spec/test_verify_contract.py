@@ -561,6 +561,8 @@ if sys.argv[4] == "full":
     for phase in ("draft", "preverify", "verify", "reconcile", "commit_preverify", "commit_verify"):
         assert runner.graph_replays.get(phase, 0) > 0, runner.graph_replays
     assert not runner.graph_fallbacks, runner.graph_fallbacks
+    assert runtime.draft_chains
+    assert all(entry.graph is None for key, entry in runtime.forwards.items() if key[0] == "draft")
 if token_map:
     assert {"preverify", "verify", "prefill"} <= checked_heads, checked_heads
 experts = runner.three_level.experts

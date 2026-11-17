@@ -285,8 +285,6 @@ class MTPProposer(Proposer):
     def capture_graphs(self, bs_list: List[int], pool) -> None:
         from freetoken.engine.graph import GraphRunner
 
-        from .chain_graph import ChainGraphs
-
         if not bs_list:
             return
         ctx = self.ctx
@@ -307,8 +305,13 @@ class MTPProposer(Proposer):
             ctx_override=dict(kv_cache=self.kv, attn_backend=self.extend_backend, hide_target_state=True),
             pool=pool,
         )
+        self.chain_graphs = self._capture_proposal_graphs(bs_list, self.extend_graphs.graph_pool)
+
+    def _capture_proposal_graphs(self, bs_list, pool):
+        from .chain_graph import ChainGraphs
+
         if self.k > 1 and ChainGraphs.supports(self.chain_backend):
-            self.chain_graphs = ChainGraphs(self, bs_list, self.extend_graphs.graph_pool)
+            return ChainGraphs(self, bs_list, pool)
 
     def propose(self, reqs: List[Req], rows: torch.Tensor, pending: torch.Tensor) -> SpecProposal:
         cs = [r.cached_len for r in reqs]

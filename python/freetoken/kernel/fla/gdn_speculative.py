@@ -9,16 +9,17 @@ import triton.language as tl
 
 @triton.jit
 def _conv_verify_kernel(
-    raw, weight, state, windows, out,
+    raw, weight, state, windows, out, slot,
     raw_row: tl.constexpr, raw_col: tl.constexpr,
     weight_row: tl.constexpr, weight_col: tl.constexpr,
     state_slot: tl.constexpr, state_col: tl.constexpr, state_time: tl.constexpr,
     CHANNELS: tl.constexpr, WIDTH: tl.constexpr, HISTORY: tl.constexpr,
-    SLOT: tl.constexpr, BLOCK: tl.constexpr, FP32_PRODUCTS: tl.constexpr,
+    DYNAMIC_SLOT: tl.constexpr, BLOCK: tl.constexpr, FP32_PRODUCTS: tl.constexpr,
 ):
     c = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     valid = c < CHANNELS
-    base = SLOT * state_slot + c * state_col
+    index = tl.load(slot) if DYNAMIC_SLOT else slot
+    base = index * state_slot + c * state_col
     for j in tl.static_range(HISTORY - 1):
         old = tl.load(state + base + (j + 1) * state_time, valid, other=0)
         tl.store(windows + c * (HISTORY + WIDTH - 1) + j, old, valid)
@@ -103,9 +104,9 @@ def conv_verify(raw, weight, state, windows, slot, *, fp32_products=True):
         raise ValueError("conv verification window has the wrong shape")
     out = torch.empty_like(raw, memory_format=torch.contiguous_format)
     _conv_verify_kernel[(triton.cdiv(channels, 128),)](
-        raw, weight, state, windows, out,
+        raw, weight, state, windows, out, slot,
         *raw.stride(), *weight.stride(), *state.stride(),
-        CHANNELS=channels, WIDTH=width, HISTORY=history, SLOT=slot, BLOCK=128,
+        CHANNELS=channels, WIDTH=width, HISTORY=history, DYNAMIC_SLOT=isinstance(slot, torch.Tensor), BLOCK=128,
         FP32_PRODUCTS=fp32_products,
         num_warps=4,
     )
@@ -113,19 +114,20 @@ def conv_verify(raw, weight, state, windows, slot, *, fp32_products=True):
 
 
 @triton.jit
-def _tree_conv_kernel(raw, weight, state, paths, depths, out,
+def _tree_conv_kernel(raw, weight, state, paths, depths, out, slot,
                       R: tl.constexpr, C: tl.constexpr, W0: tl.constexpr, W1: tl.constexpr,
                       S0: tl.constexpr, S1: tl.constexpr, S2: tl.constexpr,
                       CHANNELS: tl.constexpr, HISTORY: tl.constexpr, PATH: tl.constexpr,
-                      SLOT: tl.constexpr, FP32_PRODUCTS: tl.constexpr, BLOCK: tl.constexpr):
+                      DYNAMIC_SLOT: tl.constexpr, FP32_PRODUCTS: tl.constexpr, BLOCK: tl.constexpr):
     node = tl.program_id(0)
     c = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     depth = tl.load(depths + node)
+    index = tl.load(slot) if DYNAMIC_SLOT else slot
     acc = tl.zeros((BLOCK,), tl.float32)
     for j in tl.static_range(HISTORY + 1):
         pos = depth + j - HISTORY
         ancestor = tl.load(paths + node * PATH + tl.maximum(pos, 0))
-        old = tl.load(state + SLOT * S0 + c * S1 + (pos + HISTORY) * S2,
+        old = tl.load(state + index * S0 + c * S1 + (pos + HISTORY) * S2,
                       (c < CHANNELS) & (pos < 0), 0)
         value = tl.load(raw + ancestor * R + c * C, (c < CHANNELS) & (pos >= 0), 0)
         value = tl.where(pos < 0, old, value)
@@ -140,8 +142,8 @@ def _tree_conv_kernel(raw, weight, state, paths, depths, out,
 def tree_conv_verify(raw, weight, state, paths, depths, slot, *, fp32_products=True):
     out = torch.empty_like(raw, memory_format=torch.contiguous_format)
     _tree_conv_kernel[(raw.shape[0], triton.cdiv(raw.shape[1], 128))](
-        raw, weight, state, paths, depths, out, *raw.stride(), *weight.stride(), *state.stride(),
-        CHANNELS=raw.shape[1], HISTORY=state.shape[-1], PATH=paths.shape[1], SLOT=slot,
+        raw, weight, state, paths, depths, out, slot, *raw.stride(), *weight.stride(), *state.stride(),
+        CHANNELS=raw.shape[1], HISTORY=state.shape[-1], PATH=paths.shape[1], DYNAMIC_SLOT=isinstance(slot, torch.Tensor),
         FP32_PRODUCTS=fp32_products, BLOCK=128, num_warps=4)
     return out
 

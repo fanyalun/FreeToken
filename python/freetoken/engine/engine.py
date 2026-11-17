@@ -1459,7 +1459,7 @@ class Engine:
         return runner
 
     def _prepare_verify_batch(self, batch: Batch) -> None:
-        batch.features = self.spec.feature_sink(batch)
+        self.spec.prepare_verify_capture(batch)
 
     def commit_verify(self, reqs, counts, out: torch.Tensor) -> None:
         """Commit each verified request's first ``counts`` tokens (row i of ``out`` is reqs[i]) to the target's per-request state."""

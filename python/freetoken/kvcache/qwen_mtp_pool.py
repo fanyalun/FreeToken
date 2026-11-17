@@ -25,6 +25,12 @@ class QwenMTPKVCache(MHAKVCache):
         group = mc.linear_attention_group()
         if group is None:
             return per_page + draft_page, fixed, page_tokens, reserve
+        margin_tree = getattr(config, "speculative_tree_strategy", "draft") == "preverify_margin"
+        if margin_tree:
+            from freetoken.engine.cache_budget import preverify_tree_workspace_bytes
+            from freetoken.kvcache.linear_state_pool import verify_scratch_bytes
+
+            fixed += preverify_tree_workspace_bytes(config)
         from freetoken.engine.baseline_sd import is_online_sd
         if is_online_sd(config):
             from freetoken.engine.speculative_window import three_level_max_rows
@@ -34,9 +40,13 @@ class QwenMTPKVCache(MHAKVCache):
                                            config.speculative_skip_last_preverify)
             maximum = min(config.speculative_submit_tokens or maximum, maximum, config.speculative_max_output_tokens)
             maximum = max(maximum, config.speculative_mtp_depth + 1, config.speculative_num_draft_tokens or 0)
-            private = _linear_pool_num_slots(config) * linear_state_bytes_per_req(group, config.tp_info.size, config.dtype)
+            private = (0 if margin_tree else _linear_pool_num_slots(config)
+                       * linear_state_bytes_per_req(group, config.tp_info.size, config.dtype))
             scratch = verify_scratch_bytes(config, maximum)
             return per_page + draft_page, fixed + private + scratch, page_tokens, reserve
+        if margin_tree:
+            return (per_page + draft_page,
+                    fixed + verify_scratch_bytes(config, config.speculative_num_draft_tokens), page_tokens, reserve)
         channels = 2 * group.num_key_heads * group.key_head_dim + group.num_value_heads * group.value_head_dim
         layers = len(group.layer_ids)
         vectors = group.num_key_heads * group.key_head_dim + group.num_value_heads * group.value_head_dim

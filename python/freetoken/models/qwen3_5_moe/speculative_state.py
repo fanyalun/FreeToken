@@ -91,7 +91,7 @@ class QwenGDNVerifyState:
             raise ValueError("GDN window width differs from reserved state buffers")
         li = self.pool.local_index(layer.layer_id)
         mixed = conv_verify(
-            raw, layer._conv_weight(), self.pool.conv_states[li], self.conv_windows[li], self.slot,
+            raw, layer._conv_weight(), self.pool.conv_states[li], self.conv_windows[li], self.indices,
             fp32_products=self.conv_fp32_products,
         )
         if self.input_stash is None and self.uses_chunk(raw.dtype) and a.stride(-1) == b.stride(-1) == 1:
@@ -167,10 +167,11 @@ class QwenGDNVerifyState:
 class QwenGDNTreeVerifyState:
     """Read each node's ancestry; stage only the accepted path for normal replay."""
 
-    def __init__(self, chain_state, paths, depths, *, workspace=None):
+    def __init__(self, chain_state, paths, depths, *, workspace=None, retain_inputs=False):
         self.chain = chain_state
         self.paths, self.depths = paths, depths
         self.inputs = {}
+        self.retain_inputs = retain_inputs
         self.parents = paths.gather(1, (depths - 1).clamp_min(0)[:, None]).T.contiguous()
         pool = chain_state.pool
         self.workspace = (torch.empty((1, paths.shape[0], *pool.recurrent_states.shape[2:]),
@@ -186,7 +187,7 @@ class QwenGDNTreeVerifyState:
         chain = self.chain
         li = chain.pool.local_index(layer.layer_id)
         mixed = tree_conv_verify(raw, layer._conv_weight(), chain.pool.conv_states[li],
-                                 self.paths, self.depths, chain.slot,
+                                 self.paths, self.depths, chain.indices,
                                  fp32_products=chain.conv_fp32_products)
         self.inputs[layer.layer_id] = (raw, a, b)
         nodes = raw.shape[0]
@@ -213,4 +214,6 @@ class QwenGDNTreeVerifyState:
         for layer in self.chain.layers:
             raw, a, b = self.inputs[layer.layer_id]
             self.chain.verify_layer(layer, raw[path], a[path], b[path])
-        self.inputs.clear()
+        # Replay refills captured buffers without re-entering verify_layer.
+        if not self.retain_inputs:
+            self.inputs.clear()

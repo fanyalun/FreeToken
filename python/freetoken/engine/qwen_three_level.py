@@ -87,6 +87,9 @@ class ThreeLevelCoordinator:
                                                and getattr(engine.config, "speculative_expert_scheduler", "host") == "gpu"
                                                and getattr(engine.config, "speculative_execution_implementation", "reference") == "optimized"))
         self.inner_width, self.outer_width = self.budget.reachable_widths(engine.config.speculative_mtp_depth)
+        margin_tree = engine.config.speculative_tree_strategy == "preverify_margin"
+        if margin_tree:
+            self.inner_width = self.outer_width = engine.config.speculative_num_draft_tokens
         batch_factor = engine.config.max_running_req if runner.online else 1
         if coarse and max(self.draft_width, self.budget.submit_rows) > engine.max_seq_len:
             raise ValueError("speculative graph width exceeds context capacity")
@@ -112,10 +115,10 @@ class ThreeLevelCoordinator:
             self.experts.prepare_hybrid()
         self.verify_prefetch_signature = self._verify_prefetch_signature()
         self.compact_control = getattr(self.experts, "compact_control", False)
-        self.private_pool = None if runner.online else runner.state_adapter.private_pool()
+        self.private_pool = None if runner.online or margin_tree else runner.state_adapter.private_pool()
         runner.max_verify_width = self.outer_width
         self.private_states = {}
-        if not coarse and not runner.online:
+        if not coarse and not runner.online and not margin_tree:
             workspace = runner._gdn_workspace(runner.max_verify_width, runner.state_adapter.layers)
             self.private_states = runner.state_adapter.states(max(1, self.inner_width),
                 pool=self.private_pool, private=True, workspace=workspace)
@@ -127,6 +130,11 @@ class ThreeLevelCoordinator:
         self.candidate_host = torch.empty(self.budget.candidates, dtype=torch.int32,
                                           pin_memory=device.type == "cuda")
         self.epoch = 0
+        self.margin_tree = None
+        if margin_tree:
+            from .preverify_tree import PreverifyTreeRuntime
+
+            self.margin_tree = PreverifyTreeRuntime(self)
 
 
     def _verify_prefetch_signature(self):
@@ -182,6 +190,8 @@ class ThreeLevelCoordinator:
         return self.candidates[:len(candidates)]
 
     def step(self, anchor, remaining, eos_ids, cancelled):
+        if self.margin_tree is not None:
+            return self.margin_tree.offline_step(anchor, remaining, eos_ids, cancelled)
         runner, engine = self.runner, self.engine
         coarse = getattr(runner, "coarse_graphs", None)
         if coarse is not None:
@@ -406,6 +416,8 @@ class ThreeLevelCoordinator:
     def invalidate(self):
         if self.experts.active:
             raise RuntimeError("cannot invalidate an active three-level window")
+        if self.margin_tree is not None:
+            self.margin_tree.close()
         self.experts.graphs.clear()
         self.private_states.clear()
         self.private_pool = None

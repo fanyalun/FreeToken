@@ -189,6 +189,7 @@ class GraphRunner:
         # graphs-disabled early return so that config gets the phase too.
         emit_progress("Capturing CUDA graphs / warming up", 0, 0)
         self.graph_map: Dict[int, torch.cuda.CUDAGraph] = {}
+        self._capture_metadata = {}
         if self.max_graph_bs == 0:
             return logger.info_rank0("CUDA graph is disabled.")
 
@@ -223,12 +224,12 @@ class GraphRunner:
             graph = torch.cuda.CUDAGraph()
             batch = Batch(reqs=[self.dummy_req] * bs, phase=self.phase, rows_per_req=self.rows_per_req)
             batch.padded_reqs = batch.reqs
-            if self.batch_hook is not None:
-                self.batch_hook(batch)
             self.attn_backend.prepare_for_capture(batch)
             self.buffer.set_batch(batch)
             if self.linear_backend is not None:
                 self.linear_backend.prepare_for_capture(batch)
+            if self.batch_hook is not None:
+                self.batch_hook(batch)
             with get_global_ctx().forward_batch(batch, **self.ctx_override):
                 self._store_output(bs, self.forward())
                 # Keep the offload cache warmed for capture. Resetting here forces
@@ -240,6 +241,7 @@ class GraphRunner:
             if pool is None:
                 pool = graph.pool()  # reuse cuda graph handle to reduce memory
             self.graph_map[bs] = graph
+            self._capture_metadata[bs] = getattr(batch, "attn_metadata", None)
         self.graph_pool = pool
 
         self._reset_moe_offload_cache()
@@ -258,7 +260,9 @@ class GraphRunner:
         self.buffer.copy_from(batch)
         padded = batch.padded_size
         g = self.graph_map[padded]
-        self.attn_backend.prepare_for_replay(batch)
+        # Tree verification stages its persistent node metadata directly.
+        if batch.attn_metadata is not self._capture_metadata[padded]:
+            self.attn_backend.prepare_for_replay(batch)
         if self.linear_backend is not None:
             self.linear_backend.prepare_for_replay(batch)
         g.replay()
@@ -283,6 +287,7 @@ class GraphRunner:
         # free-before-alloc cannot reclaim this GPU memory. empty_cache() is left to the
         # caller / next capture (GraphRunner._capture_graphs already runs it).
         self.graph_map = {}
+        self._capture_metadata = {}
         self.buffer = None
         self._out = None
         gc.collect()

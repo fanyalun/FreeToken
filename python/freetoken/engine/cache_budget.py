@@ -141,6 +141,29 @@ def resolve_moe_cache_auto(
     )
 
 
+def preverify_tree_workspace_bytes(config) -> int:
+    mc = config.model_config
+    nodes, requests = config.speculative_num_draft_tokens, config.max_running_req
+    group = mc.linear_attention_group()
+    attention = nodes * (config.max_seq_len + nodes) * 4
+    metadata_rows, state_rows, recurrent_copies = requests, requests, 1
+    if config.speculative_graph == "full":
+        buckets = [1]
+        while buckets[-1] < requests:
+            buckets.append(min(2 * buckets[-1], requests))
+        metadata_rows, state_rows, recurrent_copies = 3 * sum(buckets), 2 * sum(buckets), 2 * len(buckets)
+    workspace = metadata_rows * (attention + nodes * nodes * 8)
+    workspace += requests * nodes * (mc.vocab_size * 8 + mc.hidden_size * 8)
+    recurrent = 0
+    if group is not None:
+        channels = 2 * group.num_key_heads * group.key_head_dim + group.num_value_heads * group.value_head_dim
+        layers = len(group.layer_ids)
+        workspace += state_rows * nodes * layers * (channels + 2 * group.num_value_heads) * config.dtype.itemsize
+        workspace += state_rows * layers * channels * (group.conv_kernel_dim + nodes - 2) * config.dtype.itemsize
+        recurrent = recurrent_copies * nodes * group.num_value_heads * group.key_head_dim * group.value_head_dim * 4
+    return workspace + recurrent
+
+
 def speculative_gdn_workspace_bytes(config) -> int:
     depth = getattr(config, "speculative_mtp_depth", 0) or 0
     if not depth or getattr(config, "speculative_reference_math", False):

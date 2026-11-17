@@ -17,9 +17,9 @@ from .speculative_window import SpeculativeWindow
 
 
 @triton.jit
-def _stage_rows(request_meta, ids, inputs, positions, locations, lengths, slots, table,
+def _stage_rows(request_meta, ids, inputs, positions, locations, lengths, slots, table, indptr,
                 dummy, STRIDE: tl.constexpr, WIDTH: tl.constexpr, N: tl.constexpr,
-                BLOCK: tl.constexpr, row_mask=None):
+                BLOCK: tl.constexpr, REQ_BLOCK: tl.constexpr, row_mask=None):
     row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     valid = row < N
     req, offset = row // WIDTH, row % WIDTH
@@ -34,7 +34,19 @@ def _stage_rows(request_meta, ids, inputs, positions, locations, lengths, slots,
     tl.store(inputs + row, tl.load(ids + row, valid, 0), valid)
     tl.store(positions + row, tl.where(active, position, 0), valid)
     tl.store(locations + row, loc, valid)
-    tl.store(lengths + row, tl.where(active, position + 1, 1), valid)
+    length = tl.where(active, position + 1, 1)
+    tl.store(lengths + row, length, valid)
+    requests = tl.arange(0, REQ_BLOCK)
+    starts = tl.load(request_meta + requests * 4 + 2, requests < N // WIDTH, 0)
+    counts = tl.load(request_meta + requests * 4 + 3, requests < N // WIDTH, 0)
+    # Valid rows have lengths start+1, start+2, ...; each padding row has length 1.
+    totals = tl.where(requests < N // WIDTH, WIDTH + counts * starts + counts * (counts - 1) // 2, 0)
+    prefixes = tl.cumsum(totals) - totals
+    before = tl.gather(prefixes, tl.minimum(req, REQ_BLOCK - 1), 0)
+    consumed = tl.minimum(offset, count)
+    begin = before + offset + consumed * start + consumed * (consumed - 1) // 2
+    tl.store(indptr + row, begin, valid)
+    tl.store(indptr + row + 1, begin + length, row == N - 1)
     if tl.program_id(0) == 0:
         i = tl.arange(0, BLOCK)
         tl.store(slots + i, tl.load(request_meta + i * 4 + 1, i < N // WIDTH, 0), i < N // WIDTH)
@@ -54,6 +66,32 @@ def _gather_rows(request_meta, table, indptr, indices, dummy, STRIDE: tl.constex
     tl.store(indices + begin + col, value, valid)
 
 
+@triton.jit
+def _stage_draft_step(request_meta, seed, hidden, draft_meta, ids, staged_hidden, candidates,
+                      dummy_table, dummy_slot, HIDDEN: tl.constexpr, HIDDEN_STRIDE: tl.constexpr,
+                      DEPTH: tl.constexpr, STEP: tl.constexpr, BLOCK: tl.constexpr):
+    req, tile = tl.program_id(0), tl.program_id(1)
+    width = tl.load(request_meta + req * 4 + 3)
+    candidate = STEP < width - 1
+    token = tl.load(seed + req, candidate, 0)
+    if tile == 0:
+        tl.store(candidates + req * DEPTH + STEP, token)
+    if STEP < DEPTH - 1:
+        active = STEP < width - 2
+        if tile == 0:
+            index = tl.load(request_meta + req * 4)
+            slot = tl.load(request_meta + req * 4 + 1)
+            start = tl.load(request_meta + req * 4 + 2)
+            tl.store(draft_meta + req * 4, tl.where(active, index, dummy_table))
+            tl.store(draft_meta + req * 4 + 1, tl.where(active, slot, dummy_slot))
+            tl.store(draft_meta + req * 4 + 2, tl.where(active, start + STEP, 0))
+            tl.store(draft_meta + req * 4 + 3, active.to(tl.int32))
+            tl.store(ids + req, tl.where(active, token, 0))
+        col = tile * BLOCK + tl.arange(0, BLOCK)
+        value = tl.load(hidden + req * HIDDEN_STRIDE + col, active & (col < HIDDEN), 0)
+        tl.store(staged_hidden + req * HIDDEN + col, value, col < HIDDEN)
+
+
 @dataclass
 class OnlineRequestState:
     reserved: int = 0
@@ -64,9 +102,12 @@ class OnlineRequestState:
     provisional: SpeculativeFrontier | None = None
     window: SpeculativeWindow | None = None
     routes: torch.Tensor | None = None
+    margin_window: object | None = None
 
     @property
     def loop_count(self):
+        if self.margin_window is not None:
+            return len(self.margin_window.loops)
         return len(self.window.loops) if self.window is not None else 0
 
 
@@ -80,6 +121,15 @@ class _Forward:
     graph: object = None
     output: object = None
     route_hints: torch.Tensor | None = None
+
+
+@dataclass
+class _DraftChain:
+    params: torch.Tensor
+    seed: torch.Tensor
+    hidden: torch.Tensor
+    candidates: torch.Tensor
+    graph: object = None
 
 
 class QwenBatchedOnlineRuntime:
@@ -99,18 +149,24 @@ class QwenBatchedOnlineRuntime:
                          runner.draft_width)
         if self.pool is not None:
             with torch.cuda.stream(self.engine.stream):
-                self.private_pool = LinearStatePool(self.pool._group, self.pool.num_slots,
-                    self.engine.dtype, self.engine.device, tp_size=1)
+                if self.coordinator.margin_tree is None:
+                    self.private_pool = LinearStatePool(self.pool._group, self.pool.num_slots,
+                        self.engine.dtype, self.engine.device, tp_size=1)
                 self.scratch = LinearVerifyScratch(self.pool, self.engine.config.max_running_req, self.width)
-            self.pool.verify_scratch = self.private_pool.verify_scratch = self.scratch
+            self.pool.verify_scratch = self.scratch
+            if self.private_pool is not None:
+                self.private_pool.verify_scratch = self.scratch
         self.forwards = {}
+        self.draft_chains = {}
         self.commit_forwards = {}
         self.forward_batches = {}
         self.forward_widths = {}
         self.graph_pool = None
+        extra = (self.width if getattr(self.coordinator, "margin_tree", None) is not None else
+                 max(self.width, runner.tree.topk * self.engine.config.speculative_depth) if runner.tree else 0)
         self.capacity = min(self.engine.page_table.shape[1],
             self.engine.config.speculative_max_input_tokens + self.engine.config.speculative_max_output_tokens
-            + (max(self.width, runner.tree.topk * self.engine.config.speculative_depth) if runner.tree else 0))
+            + extra)
         runner.online_runtime = self
         self.gap_pending = False
 
@@ -182,15 +238,69 @@ class QwenBatchedOnlineRuntime:
         block = triton.next_power_of_2(max(128, batch.size))
         _stage_rows[(triton.cdiv(total, block),)](entry.params, entry.ids, batch.input_ids,
             batch.positions, batch.out_loc, entry.lengths, batch.fla_metadata.cache_indices,
-            engine.page_table, engine.num_pages, stride, width, total, block, batch.speculative_row_mask)
-        batch.attn_metadata.indptr[0].zero_()
-        torch.cumsum(entry.lengths, 0, out=batch.attn_metadata.indptr[1:])
+            engine.page_table, batch.attn_metadata.indptr, engine.num_pages, stride, width,
+            total, block, triton.next_power_of_2(batch.size), batch.speculative_row_mask)
         _gather_rows[(total, triton.cdiv(self.capacity, 256))](entry.params, engine.page_table,
             batch.attn_metadata.indptr, batch.attn_metadata.indices, engine.num_pages,
             stride, width, 256)
 
+    def _draft_chain(self, reqs, starts, seeds, widths, hidden):
+        engine, bs = self.engine, len(reqs)
+        depth = self.runner.draft_width - 1
+        entry = self._entry("draft", reqs, 1, True)
+        if bs not in self.draft_chains:
+            dummy = engine.dummy_req
+            chain = _DraftChain(
+                torch.tensor([[dummy.table_idx, gdn_slot(dummy), 0, 0]] * bs,
+                             dtype=torch.int32, device=engine.device),
+                torch.zeros_like(entry.ids), torch.zeros_like(entry.hidden),
+                torch.zeros((bs, depth), dtype=torch.int32, device=engine.device))
+
+            def forward():
+                token, previous = chain.seed, chain.hidden
+                for step in range(depth):
+                    tiles = triton.cdiv(previous.shape[-1], 256) if step < depth - 1 else 1
+                    _stage_draft_step[(bs, tiles)](chain.params, token, previous,
+                        entry.params, entry.ids, entry.hidden, chain.candidates,
+                        dummy.table_idx, gdn_slot(dummy), previous.shape[-1], previous.stride(0),
+                        depth, step, 256)
+                    if step < depth - 1:
+                        self._stage(entry, 1)
+                        with engine.ctx.forward_batch(entry.batch):
+                            value = engine.mtp.forward(entry.batch.input_ids, entry.hidden)
+                            logits_hidden, previous = value if isinstance(value, tuple) else (value, value)
+                            token = engine.mtp.map_tokens(engine.mtp.greedy(logits_hidden)).to(torch.int32)
+
+            with engine.model.forward_host_ctx(entry.batch, True):
+                forward()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=engine.stream, pool=self.graph_pool):
+                    forward()
+                self.graph_pool = graph.pool()
+                chain.graph = graph
+            self.draft_chains[bs] = chain
+            self.runner.graph_captures["draft"] = self.runner.graph_captures.get("draft", 0) + 1
+        chain = self.draft_chains[bs]
+        host = torch.tensor([[r.table_idx, gdn_slot(r), start, width]
+                             for r, start, width in zip(reqs, starts, widths)],
+                            dtype=torch.int32, pin_memory=True)
+        chain.params.copy_(host, non_blocking=True)
+        chain.seed.copy_(seeds.reshape(bs))
+        chain.hidden.copy_(hidden.reshape_as(chain.hidden))
+        self.forward_batches["draft"] = max(self.forward_batches.get("draft", 0), bs)
+        self.forward_widths["draft"] = 1
+        sample = (self.runner.prefetch_timings.begin("draft", bs * (depth - 1), engine.stream)
+                  if self.coordinator.experts.auto_gap else None)
+        with engine.model.forward_host_ctx(entry.batch, True):
+            chain.graph.replay()
+        self.runner.prefetch_timings.end(sample)
+        self.runner.graph_replays["draft"] = self.runner.graph_replays.get("draft", 0) + 1
+        return chain.candidates
+
     def _call(self, phase, reqs, starts, tokens, lengths, *, private=False, hidden=None, trees=None,
-              route_hints=None):
+              route_hints=None, chain=False):
+        if chain:
+            return self._draft_chain(reqs, starts, tokens, lengths, hidden), None
         logical_width = tokens.shape[1]
         width = logical_width if trees is not None or phase == "draft" else self._graph_width(logical_width, private)
         self.forward_widths[phase] = width
@@ -289,6 +399,10 @@ class QwenBatchedOnlineRuntime:
         for i, (req, width) in enumerate(zip(reqs, widths)):
             state = self._reserve_req(scheduler, req, starts[i] + width)
             inputs[i, 0] = state.window.candidates[-1] if state.window.candidates else state.anchor[0]
+        if self.runner.use_graph and maximum > 2:
+            drafts, _ = self._call("draft", reqs, starts, seeds, widths, hidden=hidden, chain=True)
+            inputs[:, 1:].copy_(drafts[:, :maximum - 1])
+            return inputs
         for step in range(maximum - 1):
             active = [i for i, width in enumerate(widths) if step < width - 1]
             inputs[active, step + 1] = seeds[active]
@@ -338,34 +452,9 @@ class QwenBatchedOnlineRuntime:
         return trees, torch.stack([t.verify_inputs() for t in trees])
 
     def _accept_trees(self, reqs, trees, predictions, hidden, state, starts, limits, eos_ids):
-        from .speculative_tree import greedy_tree_commit
-        from .speculative import VerifyResult
+        from .speculative_tree import accept_batched_trees
 
-        paths, output, counts, accepted, terminal = [], [], [], [], []
-        width = predictions.shape[1]
-        for i, (req, tree, limit) in enumerate(zip(reqs, trees, limits)):
-            commit, path = greedy_tree_commit(tree, VerifyResult(predictions[i], hidden[i]),
-                remaining=limit, eos_ids=() if req.sampling_params.ignore_eos else eos_ids)
-            paths.append(torch.cat((path, path[-1:].expand(width - path.numel()))))
-            output.append(torch.cat((commit.tokens, commit.tokens[-1:].expand(width - commit.tokens.numel()))))
-            counts.append(commit.input_count)
-            accepted.append(commit.accepted_drafts)
-            terminal.append(commit.terminal)
-        paths = torch.stack(paths)
-        if state is not None:
-            state.stage_commit(paths)
-        locations = torch.stack([self.engine.page_table[r.table_idx, start:start + width]
-                                 for r, start in zip(reqs, starts)])
-        source = locations.gather(1, paths).flatten().long()
-        target = locations.flatten().long()
-        kv = self.engine.kv_cache._kv_buffer[:, :-1]
-        kv[:, :, target] = kv.index_select(2, source)
-        hidden = hidden.gather(1, paths[:, :, None].expand_as(hidden))
-        tokens = torch.stack(output)
-        controls = torch.stack((torch.stack(counts), torch.stack(accepted), torch.stack(terminal)), 1)
-        host = torch.cat((tokens, controls), 1).cpu().tolist()
-        return tokens, hidden, [r[:r[-3]] for r in host], [r[-3] for r in host], [
-            r[-2] for r in host], [bool(r[-1]) for r in host], paths
+        return accept_batched_trees(self.engine, reqs, trees, predictions, hidden, state, starts, limits, eos_ids)
 
     def _accept(self, reqs, inputs, predictions, widths, limits, eos_ids):
         bs, width = predictions.shape
@@ -539,6 +628,8 @@ class QwenBatchedOnlineRuntime:
         return result
 
     def _decode(self, scheduler, reqs, mixed):
+        if self.coordinator.margin_tree is not None:
+            return self.coordinator.margin_tree.online_decode(self, scheduler, reqs, mixed)
         config, budget = self.engine.config, self.coordinator.budget
         remaining = {r.uid: r.max_device_len - r.input_ids.numel() for r in reqs}
         for req in reqs:
@@ -697,6 +788,7 @@ class QwenBatchedOnlineRuntime:
         self._join_gap()
         self.engine.stream.synchronize()
         self.forwards.clear()
+        self.draft_chains.clear()
         self.commit_forwards.clear()
         self.graph_pool = None
         self.requests.clear()

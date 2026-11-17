@@ -948,11 +948,17 @@ def parse_args(
     parser.add_argument("--speculative-eagle-topk", type=int, default=ServerArgs.speculative_eagle_topk,
                         help="MTP candidate expansion width (default: 2); set 1 for chain speculation.")
     parser.add_argument("--speculative-num-draft-tokens", type=int, default=ServerArgs.speculative_num_draft_tokens,
-                        help="MTP tree verification node budget, including the anchor.")
+                        help="Tree node budget including the anchor; preverify_margin applies it to the whole provisional window.")
+    parser.add_argument("--speculative-tree-strategy", choices=["draft", "preverify_margin"],
+                        default=ServerArgs.speculative_tree_strategy,
+                        help="Branch in the MTP Draft, or in three-level Pre-Verify using its top-two logit margin.")
+    parser.add_argument("--speculative-preverify-branch-threshold", type=float,
+                        default=ServerArgs.speculative_preverify_branch_threshold,
+                        help="Pre-Verify branches when top-1 logit minus top-2 logit is below this value (default: 0.5).")
     parser.add_argument("--speculative-graph", choices=["eager", "full"], default=ServerArgs.speculative_graph,
-                        help="Three-level execution: full CUDA Graphs (default for chain MTP), or eager; tree MTP requires eager.")
+                        help="Three-level execution: full CUDA Graphs for chains and preverify_margin trees, or eager.")
     parser.add_argument("--speculative-graph-widths", type=int, nargs="+", default=ServerArgs.speculative_graph_widths,
-                        help="Override online three-level graph widths; default only the maximum width of each stage. Custom lists always include the stage maximum and ignore larger widths.")
+                        help="Override online three-level chain graph widths; default only the maximum width of each stage. preverify_margin trees capture only their maximum node budget.")
     parser.add_argument("--speculative-max-loops", type=int, default=ServerArgs.speculative_max_loops,
                         help="Maximum inner loops before Full Verify; mixed prefill/decode verifies immediately.")
     parser.add_argument("--speculative-preverify-token-map", action="store_true",

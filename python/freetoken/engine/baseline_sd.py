@@ -22,7 +22,8 @@ def resolve_capacity(config) -> tuple[int, int]:
     if any(type(value) is not int or value < 1 for value in limits):
         raise ValueError("baseline SD requires explicit positive maximum input and output tokens")
     capacity = sum(limits)
-    if getattr(config, "speculative_eagle_topk", 1) > 1:
+    if (getattr(config, "speculative_eagle_topk", 1) > 1
+            or getattr(config, "speculative_tree_strategy", "draft") == "preverify_margin"):
         capacity += max(config.speculative_num_draft_tokens,
                         config.speculative_depth * config.speculative_eagle_topk)
     if capacity > config.max_seq_len:

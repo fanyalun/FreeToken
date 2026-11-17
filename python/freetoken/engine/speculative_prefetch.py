@@ -28,7 +28,7 @@ def validate_prefetch(config):
         raise ValueError("Full Verify prefetch must start with zero")
 
 
-def resolve_prefetch_rates(engine):
+def resolve_prefetch_rates(engine, *, preverify_rows, verify_rows):
     from freetoken.moe.bench_profile import layer_kind_key, load_layer_kinds, prefetch_rates
     from freetoken.utils import init_logger
     from .engine import _profile_gpu, offload_layer_methods
@@ -37,8 +37,8 @@ def resolve_prefetch_rates(engine):
     methods = offload_layer_methods(engine.model)
     gpu_name, gpu_uuid = _profile_gpu(engine.device.index)
     rows = load_layer_kinds(gpu_name=gpu_name, gpu_uuid=gpu_uuid) or {}
-    phases, missing = [], False
-    for phase in ("preverify", "verify"):
+    phases, missing = [], set()
+    for phase, max_rows in (("preverify", preverify_rows), ("verify", verify_rows)):
         values = []
         for li, method in enumerate(methods):
             fmt, opts = method.cpu_spec()
@@ -51,15 +51,18 @@ def resolve_prefetch_rates(engine):
                 matches = [v for k, v in rows.items() if k.startswith(prefix)]
                 row = max(matches, key=lambda v: v.get("measured_at", ""), default=None)
             size = sum(bank[0].numel() * bank.element_size() for bank in cache.pool_bank_views(li))
-            rates = prefetch_rates(row, size, hybrid=phase in config.speculative_hybrid_phases
+            rates = prefetch_rates(row, size, max_rows=max_rows, hybrid=phase in config.speculative_hybrid_phases
                                    and cache.decode_target == "hybrid")
-            missing |= rates is None
+            if rates is None:
+                missing.add(max_rows)
             values.append(rates)
         phases.append(tuple(values))
     if missing:
         init_logger(__name__).warning_rank0(
-            "Automatic prefetch needs GPU/PCIe probes from `ft bench bw --model <checkpoint>`; "
-            "unmeasured layers use zero automatic prefetch. Explicit quotas still apply.")
+            "Automatic prefetch needs maximum-width GPU/PCIe probes for %s rows; "
+            "rerun `ft bench bw --model <checkpoint> --max-running-requests %s` "
+            "with the serving speculative depth/loop settings. Unmeasured layers use zero automatic prefetch.",
+            sorted(missing), config.max_running_req)
     return tuple(phases)
 
 

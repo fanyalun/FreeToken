@@ -215,7 +215,8 @@ class QwenMTPRunner:
         if getattr(engine.config, "speculative_three_level", False) and not reference_ar:
             from .qwen_three_level import ThreeLevelCoordinator
             self.three_level = ThreeLevelCoordinator(self)
-            if not self.online and getattr(engine.config, "speculative_graph_implementation", "reference") in ("coarse", "full"):
+            if (not self.online and self.three_level.margin_tree is None
+                    and getattr(engine.config, "speculative_graph_implementation", "reference") in ("coarse", "full")):
                 from .qwen_speculative_graph import QwenSpeculativeGraphSet
                 self.coarse_graphs = QwenSpeculativeGraphSet(self.three_level)
                 with torch.cuda.stream(engine.stream):
@@ -353,7 +354,7 @@ class QwenMTPRunner:
             self.engine.page_table[0].zero_()
         self._reserved_len = 0
 
-    def _target(self, batch, *, need_logits=True, preverify=False):
+    def _target(self, batch, *, need_logits=True, preverify=False, top2=False):
         if self.reference_ar:
             self.engine.graph_runner.pad_batch(batch)
             args = self.engine.sampler.prepare(batch)
@@ -367,6 +368,15 @@ class QwenMTPRunner:
                 if head.kept_rows is None:
                     raise RuntimeError("Pre-Verify requires the prepared MTP token-map head")
                 head, token_ids = head.kept_rows
+            if top2:
+                from .preverify_tree import PreverifyTop2
+
+                logits = head.logits(hidden).float()
+                values, ids = logits.topk(2, dim=-1)
+                if token_ids is not None:
+                    ids = token_ids[ids]
+                return PreverifyTop2(ids, values[:, 0] - values[:, 1],
+                                     values - logits.logsumexp(-1, keepdim=True)), hidden
             greedy = getattr(head, "greedy", None)
             tokens = ((greedy(hidden) if greedy is not None else head.forward(hidden).argmax(-1))
                       .to(torch.int32) if need_logits else None)

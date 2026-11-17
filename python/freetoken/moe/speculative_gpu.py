@@ -75,9 +75,13 @@ def _plan(ids, weights, mapping, pending, refs, history, ready_history, widths, 
         tl.store(history + base + k, tl.where(valid, e, -1), k < INNER_ROWS * TOPK)
         tl.store(ready_history + base + k, ready, k < INNER_ROWS * TOPK)
         tl.store(widths + loop * LAYERS + LAYER, rows)
-        same_row = k[:, None] // TOPK == k[None, :] // TOPK
-        better = (w[None, :] > w[:, None]) | ((w[None, :] == w[:, None]) & (k[None, :] < k[:, None]))
-        rank = tl.sum((same_row & better & valid[None, :]).to(tl.int32), 1)
+        columns = tl.arange(0, triton.next_power_of_2(TOPK))
+        neighbors = (k // TOPK)[:, None] * TOPK + columns[None, :]
+        neighbor_valid = valid[:, None] & (columns[None, :] < TOPK)
+        neighbor_weights = tl.load(weights + neighbors, neighbor_valid, 0)
+        better = ((neighbor_weights > w[:, None])
+                  | ((neighbor_weights == w[:, None]) & (columns[None, :] < (k % TOPK)[:, None])))
+        rank = tl.sum((better & neighbor_valid).to(tl.int32), 1)
         if POLICY:
             threshold_keep = valid & (w.to(tl.float32) * tl.load(importance + LAYER) >= TAU)
         else:
@@ -89,7 +93,9 @@ def _plan(ids, weights, mapping, pending, refs, history, ready_history, widths, 
             tl.store(weight_history + base + k, w, k < INNER_ROWS * TOPK)
             tl.store(keep_history + base + k, keep, k < INNER_ROWS * TOPK)
         if RENORMALIZE:
-            mass = tl.sum(tl.where(same_row & keep[None, :], w[None, :], 0), 1)
+            neighbor_keep = tl.gather(keep, tl.minimum(neighbors, N - 1).reshape(
+                (N * triton.next_power_of_2(TOPK),)), 0).reshape((N, triton.next_power_of_2(TOPK)))
+            mass = tl.sum(tl.where(neighbor_valid & neighbor_keep, neighbor_weights, 0), 1)
             w = w / tl.where(mass > 0, mass, 1)
     else:
         predicted_active = tl.load(refs + LAYER * EXPERTS + experts, experts < EXPERTS, 0) > 0
@@ -104,12 +110,9 @@ def _plan(ids, weights, mapping, pending, refs, history, ready_history, widths, 
     # A 256-expert reduction avoids a wide final-window query-by-query matrix.
     actual = tl.histogram(e, E, mask=valid) > 0
     if PREVERIFY:
-        priority = tl.min(tl.where((experts[:, None] == e[None, :]) & valid[None, :], k[None, :], 2147483647), 1)
-        occupied = tl.load(mapping + LAYER * EXPERTS + experts, experts < EXPERTS, -1) >= 0
-        old_priority = tl.load(queue + LAYER * EXPERTS + experts, experts < EXPERTS, 2147483647)
-        priority += LAYER * MAX_ROWS * TOPK
-        priority = tl.where(actual & (count == 0) & ~occupied, priority, 2147483647)
-        tl.store(queue + LAYER * EXPERTS + experts, tl.minimum(priority, old_priority), experts < EXPERTS)
+        retained = tl.gather(count, e, 0)
+        tl.atomic_min(queue + owner, k + LAYER * MAX_ROWS * TOPK,
+                      valid & (retained == 0) & (slot < 0))
         tl.atomic_add(stats + 2, tl.sum(valid.to(tl.int32), 0))
         tl.atomic_add(stats + 3, tl.sum(keep.to(tl.int32), 0))
     else:
@@ -591,7 +594,8 @@ class GPUExpertCache:
         auto = (config.speculative_prefetch_layer_experts is None and config.speculative_prefetch_layer_quotas is None,
                 config.speculative_verify_prefetch_layer_experts is None and config.speculative_verify_prefetch_layer_quotas is None,
                 config.speculative_prefetch_gap_capacity is None)
-        rates = resolve_prefetch_rates(engine) if config.speculative_prefetch and any(auto) else None
+        rates = (resolve_prefetch_rates(engine, preverify_rows=inner_rows, verify_rows=max_rows)
+                 if config.speculative_prefetch and any(auto) else None)
         options = dict(
             max_loops=max_loops, max_rows=max_rows, inner_rows=inner_rows,
             use_graph=use_graph, preverify_policy=preverify_policy,

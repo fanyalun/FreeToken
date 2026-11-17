@@ -79,6 +79,7 @@ class SpecRunner:
     def attach(self, engine) -> None:
         """Second construction phase, after the pools and before graph capture."""
         self.engine = engine
+        self.tree_captures = {}
         self._host = torch.zeros(self.config.max_running_req + 1, self.k + 2, dtype=torch.int64, pin_memory=True)
         pool = engine.linear_state_pool
         states = {s.name: pool.slot_state(s.name) for s in self.config.spec_slot_states} if pool is not None else {}
@@ -88,10 +89,19 @@ class SpecRunner:
         ))
 
     def detach(self, *, keep_kv: bool) -> None:
+        self.tree_captures.clear()
         self.proposer.detach(keep_kv=keep_kv)
 
     def capture_graphs(self, bs_list: List[int], pool) -> None:
         self.proposer.capture_graphs(bs_list, pool)
+
+    def prepare_verify_capture(self, batch: Batch) -> None:
+        batch.features = self.feature_sink(batch)
+        if self.config.speculative_algorithm == "mtp" and self.config.speculative_eagle_topk > 1:
+            from .mtp.tree_graph import TreeVerifyCapture
+
+            capture = TreeVerifyCapture(self.engine, batch, self.config.speculative_num_steps)
+            self.tree_captures[batch.size] = capture
 
     def feature_sink(self, batch: Batch) -> FeatureSink | None:
         return self.proposer.feature_sink(batch)
