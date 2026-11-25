@@ -32,7 +32,7 @@ def _stage(context, start, rows, loop, candidates, limit, remaining, accept_rema
 @triton.jit
 def _metadata(ids, table, inputs, positions, out_loc, indptr, indices, valid_rows, context,
               WIDTH: tl.constexpr, STEP: tl.constexpr, BLOCK: tl.constexpr, FIXED: tl.constexpr = False,
-              q_positions=None):
+              q_positions=None, mrope=None, mrope_delta=None):
     row = tl.program_id(1)
     col = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     start = tl.load(context)
@@ -50,6 +50,10 @@ def _metadata(ids, table, inputs, positions, out_loc, indptr, indices, valid_row
     if tl.program_id(0) == 0:
         tl.store(inputs + row, tl.load(ids + row, valid, 0))
         tl.store(positions + row, tl.where(valid, end - 1, 0))
+        if mrope is not None:
+            rope_position = tl.where(valid, end - 1 + tl.load(mrope_delta), 0)
+            for axis in tl.static_range(3):
+                tl.store(mrope + axis * WIDTH + row, rope_position)
         if FIXED:
             tl.store(q_positions + row, tl.where(valid, end - 1, -1))
         tl.store(out_loc + row, tl.load(table + end - 1, valid, 0))
@@ -114,6 +118,8 @@ class QwenSpeculativeGraphSet:
             raise ValueError("speculative graph width exceeds context capacity")
         # start, valid rows, loop, candidate offset, candidate limit, remaining, accept cap
         self.context = torch.zeros(7, dtype=torch.int32, device=self.engine.device)
+        self.mrope_delta = (torch.zeros((), dtype=torch.int32, device=self.engine.device)
+                            if self.engine.config.model_config.model_is_mrope else None)
         self.anchor = torch.zeros(1, dtype=torch.int32, device=self.engine.device)
         self.draft_context = torch.zeros_like(self.context)
         self.draft_anchor = torch.zeros_like(self.anchor)
@@ -198,6 +204,8 @@ class QwenSpeculativeGraphSet:
         batch.padded_reqs = reqs
         batch.input_ids = torch.zeros(width, dtype=torch.int32, device=device)
         batch.positions = torch.zeros_like(batch.input_ids)
+        if self.mrope_delta is not None:
+            batch.mrope_positions = torch.zeros(3, width, dtype=torch.int32, device=device)
         batch.out_loc = torch.zeros_like(batch.input_ids)
         batch.linear_table_idx = torch.ones_like(batch.input_ids)
         batch.rowwise_linear, batch.gdn_verify_state = True, state
@@ -225,7 +233,8 @@ class QwenSpeculativeGraphSet:
             inputs, self.page_table, batch.input_ids, batch.positions, batch.out_loc,
             batch.attn_metadata.indptr, batch.attn_metadata.indices, batch.speculative_valid_rows,
             self.context if context is None else context,
-            batch.size, step, 256, True, batch.attn_metadata.q_positions)
+            batch.size, step, 256, True, batch.attn_metadata.q_positions,
+            batch.mrope_positions, self.mrope_delta)
 
     def _propose(self, inputs, anchor, width, context):
         inputs[:1].copy_(anchor)
@@ -441,6 +450,8 @@ class QwenSpeculativeGraphSet:
                           f"{'shared online requests' if self.runner.online else 'offline request'}")
 
     def stage(self, start, rows, loop, candidates, limit, remaining, accept_remaining):
+        if self.mrope_delta is not None:
+            self.mrope_delta.fill_(self.runner.mrope_delta)
         _stage[(1,)](self.context, start, rows, loop, candidates, limit, remaining, accept_remaining)
 
     def _bind_pages(self):

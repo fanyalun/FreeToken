@@ -98,6 +98,13 @@ def test_batch_rows_follow_the_reqs_in_batch_order():
     assert rows == [2, 3, 4, 6, 7, 8, 9]  # req 2 starts at batch row 6; its image rows 1..5 land on its first four tokens
     assert block_ends == [0, 0, 5, 5, 5, 0, 8, 8, 8, 8, 0, 0]  # every image row carries its span's end in request positions
 
+    # Draft rows pair target row p with token p+1, including the next chunk's first image row.
+    a.device_len = a.extend_len = 2
+    jobs, plan, rows, _ = plan_mm_batch([a, b], None, token_shift=1)
+    assert [j.hash for j in jobs] == [7, 8]
+    assert plan == [(1, 7, 0, 1, 3, 1), (2, 8, 2, 5, 5, 0)]
+    assert rows == [1, 2, 3, 4]
+
 
 def test_chunk_end_never_lands_inside_an_image_span():
     items = [_item(1, [[10, 20]]), _item(2, [[22, 40]])]

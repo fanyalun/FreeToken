@@ -412,19 +412,27 @@ def test_fused_topk_handles_non_power_of_2_k():
 # Ties get their own case below, because torch.topk does not break them by expert id.
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @pytest.mark.parametrize("renormalize", [True, False])
+@pytest.mark.parametrize("restrict_experts", [False, True])
 @pytest.mark.parametrize(
     "num_tokens,num_experts,topk",
     [(1, 512, 10), (7, 512, 10), (129, 512, 10), (33, 512, 6), (4, 64, 3)],
 )
-def test_fused_topk_softmax_matches_torch_reference(num_tokens, num_experts, topk, renormalize):
+def test_fused_topk_softmax_matches_torch_reference(num_tokens, num_experts, topk, renormalize, restrict_experts):
     from freetoken.kernel.triton.moe_router import fused_topk_softmax
     from freetoken.moe.fused import _torch_fused_topk
 
     gen = torch.Generator(device="cuda").manual_seed(num_tokens * 31 + topk)
     gating = torch.randn(num_tokens, num_experts, generator=gen, device="cuda")
 
-    weights, ids = fused_topk_softmax(gating, topk, renormalize)
-    ref_w, ref_i = _torch_fused_topk(gating, topk, renormalize, None)
+    expert_mask = None
+    reference_logits = gating
+    if restrict_experts:
+        expert_mask = torch.arange(num_experts, device="cuda") % 2 == 0
+        reference_logits = gating.masked_fill(~expert_mask, -torch.inf)
+    weights, ids = fused_topk_softmax(gating, topk, renormalize, expert_mask=expert_mask)
+    ref_w, ref_i = _torch_fused_topk(reference_logits, topk, renormalize, None)
+    if restrict_experts and not renormalize:
+        ref_w = gating.softmax(-1).gather(1, ref_i.long())
 
     assert weights.dtype == torch.float32 and ids.dtype == torch.int32
     assert torch.equal(ids, ref_i)
@@ -432,18 +440,28 @@ def test_fused_topk_softmax_matches_torch_reference(num_tokens, num_experts, top
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-def test_fused_topk_softmax_ties_pick_the_lowest_expert_id():
+@pytest.mark.parametrize("allowed", [None, (2, 5), ()])
+def test_fused_topk_softmax_ties_pick_the_lowest_expert_id(allowed):
     from freetoken.kernel.triton.moe_router import fused_topk_softmax
 
     gating = torch.full((2, 8), -10.0, device="cuda")
     gating[0, [6, 2, 5]] = 1.0  # three-way tie for two slots
     gating[1] = 0.0  # whole row tied
 
-    weights, ids = fused_topk_softmax(gating, 3, renormalize=True)
+    if allowed is None:
+        mask = None
+        ids_expected = [[2, 5, 6], [0, 1, 2]]
+        weights_expected = [1.0 / 3.0] * 3
+    else:
+        mask = torch.zeros(8, dtype=torch.bool, device="cuda")
+        mask[list(allowed)] = True
+        missing = 3 - len(allowed)
+        ids_expected = [list(allowed) + [-1] * missing] * 2
+        weights_expected = [1.0 / max(1, len(allowed))] * len(allowed) + [0.0] * missing
+    weights, ids = fused_topk_softmax(gating, 3, renormalize=True, expert_mask=mask)
 
-    assert ids[0].tolist() == [2, 5, 6]
-    assert ids[1].tolist() == [0, 1, 2]
-    torch.testing.assert_close(weights, torch.full((2, 3), 1.0 / 3.0, device="cuda"))
+    assert ids.tolist() == ids_expected
+    torch.testing.assert_close(weights, torch.tensor([weights_expected] * 2, device="cuda"))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")

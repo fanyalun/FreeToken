@@ -73,6 +73,7 @@ def _router_triton_kernel(
     RENORMALIZE: tl.constexpr,
     HAS_TOKEN_LIMIT: tl.constexpr,
     launch_pdl: tl.constexpr,
+    expert_mask_ptr=None,
 ) -> None:
     # Row-tiled: each program handles BLOCK_M rows; all reductions run along the
     # expert (N) axis. Tiling rows keeps CTAs large enough to stay occupancy-bound
@@ -107,6 +108,10 @@ def _router_triton_kernel(
 
     if N_GROUP > 1:
         ranked = _keep_top_groups(ranked, offs_n, N_GROUP, TOPK_GROUP, N // N_GROUP, BLOCK_G)
+    if expert_mask_ptr is not None:
+        eligible = tl.load(expert_mask_ptr + offs_n, mask=mask_n, other=False)
+        available = tl.broadcast_to(eligible[None, :], ranked.shape)
+        ranked = tl.where(available, ranked, -float("inf"))
 
     offs_k = tl.arange(0, BLOCK_K)
     mask_k = offs_k < K
@@ -116,15 +121,24 @@ def _router_triton_kernel(
     cur = ranked
     for k in tl.static_range(K):
         max_val = tl.max(cur, axis=1)[:, None]
-        lane_id = tl.where(cur == max_val, offs_n[None, :], N + 1)  # lowest expert id wins ties
+        winner = cur == max_val
+        if expert_mask_ptr is not None:
+            winner &= available
+        lane_id = tl.where(winner, offs_n[None, :], N + 1)  # lowest expert id wins ties
         win_lane = tl.min(lane_id, axis=1)[:, None].to(tl.int32)
         win_activated = tl.sum(
             tl.where(offs_n[None, :] == win_lane, activated, 0.0), axis=1
         )[:, None]
         slot = offs_k[None, :] == k
         selected_vals = tl.where(slot, win_activated, selected_vals)
-        selected_idx = tl.where(slot, win_lane, selected_idx)
+        if expert_mask_ptr is not None:
+            win_id = tl.where(win_lane < N, win_lane, -1)
+        else:
+            win_id = win_lane
+        selected_idx = tl.where(slot, win_id, selected_idx)
         cur = tl.where(offs_n[None, :] == win_lane, -float("inf"), cur)
+        if expert_mask_ptr is not None:
+            available &= offs_n[None, :] != win_lane
 
     if launch_pdl:
         tl.extra.cuda.gdc_launch_dependents()
@@ -158,6 +172,7 @@ def _launch_router(
     n_group: int,
     topk_group: int,
     num_token_non_padded: torch.Tensor | None,
+    expert_mask: torch.Tensor | None = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     assert gating_output.ndim == 2, "gating_output must be 2D"
     M, N = gating_output.shape
@@ -201,6 +216,7 @@ def _launch_router(
         RENORMALIZE=renormalize,
         HAS_TOKEN_LIMIT=num_token_non_padded is not None,
         launch_pdl=_pdl_supported(),
+        expert_mask_ptr=expert_mask,
         num_warps=num_warps,
     )
     return weights, indices
@@ -211,12 +227,15 @@ def fused_topk_softmax(
     topk: int,
     renormalize: bool,
     num_token_non_padded: torch.Tensor | None = None,
+    *,
+    expert_mask: torch.Tensor | None = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Softmax over all experts, top-k, then renormalize; ties keep the lowest expert id.
 
     ``num_token_non_padded`` is a device scalar; rows at or past it get expert id -1.
+    ``expert_mask`` limits selection. Unfilled slots have expert id -1 and zero weight.
     """
-    return _launch_router(gating_output, None, topk, renormalize, 1.0, 1, 1, num_token_non_padded)
+    return _launch_router(gating_output, None, topk, renormalize, 1.0, 1, 1, num_token_non_padded, expert_mask)
 
 
 def fused_topk_sigmoid(

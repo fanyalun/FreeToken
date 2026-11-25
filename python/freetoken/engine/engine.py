@@ -477,8 +477,6 @@ class Engine:
             from .speculative_config import resolve_draft_method
             from .speculative_prefetch import prepare_prefetch, validate_prefetch
             self.draft_method = resolve_draft_method(config)
-            if config.active_encoders:
-                raise ValueError("three_level_gpu currently requires text-only input")
             prepare_prefetch(config)
             validate_prefetch(config)
         # KV pool family fixed at construction from the model config: its classmethods own the
@@ -675,28 +673,40 @@ class Engine:
             from .qwen_mtp import QwenMTPRunner
             self.speculative_runner = QwenMTPRunner(self)
 
-    def generate_speculative(self, input_ids, *, max_tokens, eos_ids=(), cancel=None, prompt_chunk_size=None):
+    def generate_speculative(self, input_ids, *, max_tokens, eos_ids=(), cancel=None, prompt_chunk_size=None, images=None):
+        """Generate from a tokenized prompt and optional raw images in placeholder order."""
         if self.speculative_runner is None:
             raise ValueError("enable speculative_mode=three_level_gpu")
         return self.speculative_runner.generate(input_ids, max_tokens=max_tokens,
-            eos_ids=tuple(eos_ids), cancel=cancel, prompt_chunk_size=prompt_chunk_size)
+            eos_ids=tuple(eos_ids), cancel=cancel, prompt_chunk_size=prompt_chunk_size, images=images)
 
     def _plan_speculative_memory(self, *, minimum=0, maximum=0, slot_bytes=0, cache_cost=None):
         from .cache_budget import speculative_gdn_workspace_bytes, speculative_hybrid_workspace_bytes
+
         config = self.config
-        capacity, pages = resolve_capacity(config)
-        per_page, fixed, _, _ = self._pool_cls.kv_cost(config)
+        per_page, workspace, _, _ = self._pool_cls.kv_cost(config)
+        if is_native_sd(config):
+            capacity, pages = resolve_capacity(config)
+            workspace += speculative_gdn_workspace_bytes(config) + speculative_hybrid_workspace_bytes(config)
+            mode = "three-level"
+        else:
+            pages = config.num_page_override
+            capacity, _ = _seq_limits(config, pages * config.page_size)
+            spec_fixed, draft_page = self._spec_budget(config)
+            workspace += spec_fixed
+            per_page += draft_page
+            mode = "MTP"
         budget = int(config.memory_ratio * self._baseline_free)
         plan = plan_static_memory(capacity_tokens=capacity, kv_pages=pages, budget_bytes=budget,
             weights_bytes=self._weights_bytes, kv_bytes=(pages + 1) * per_page,
             state_bytes=state_pool_bytes(config),
-            workspace_bytes=fixed + speculative_gdn_workspace_bytes(config) + speculative_hybrid_workspace_bytes(config),
+            workspace_bytes=workspace,
             runtime_reserve_bytes=self._baseline_free - budget,
             expert_slot_bytes=slot_bytes, minimum_slots=minimum, maximum_slots=maximum,
             slots=0 if config.moe_cache_auto or not slot_bytes else config.moe_cache_size,
             cache_bytes_for_slots=cache_cost)
         self.baseline_sd_memory_plan = plan
-        logger.info_rank0(f"three-level static memory plan: {plan.as_dict()}")
+        logger.info_rank0(f"{mode} static memory plan: {plan.as_dict()}")
         return plan.final_slots
 
     def _init_communication(self, config: EngineConfig) -> torch.distributed.ProcessGroup:
@@ -789,7 +799,7 @@ class Engine:
         torch.cuda.synchronize(self.device)
 
     @torch.inference_mode()
-    def _run_mm_encoder(self, batch: Batch) -> None:
+    def _run_mm_encoder(self, batch: Batch, *, consume: bool = True) -> None:
         """Encode the chunk's cache-miss items and gather its embedding rows into batch.mm_embeds, right before the LM forward."""
         cache = self.encoder_cache
         jobs = batch.mm_encoder_jobs or ()
@@ -810,7 +820,8 @@ class Engine:
         parts = []
         for uid, item_hash, lo, hi, _, _ in batch.mm_gather_plan:
             parts.append(cache.get_slice(item_hash, lo, hi, self.device))
-            cache.consume(item_hash, uid, hi - lo)
+            if consume:
+                cache.consume(item_hash, uid, hi - lo)
         if parts:
             batch.mm_embeds = torch.cat([p.to(self.dtype) for p in parts], dim=0)
 
@@ -936,7 +947,10 @@ class Engine:
         # with GPU decode, a pool below num_experts slots bounds the batch; the startup split keeps room for one request's decode step
         pools = self._moe_pools(config.decode_rows_per_req if decode_target == "gpu" else 1)
         size_cap = sum(p.max_num_slots for p in pools)
-        if config.moe_cache_auto and is_native_sd(config):
+        fixed_speculative_kv = is_native_sd(config) or (
+            config.speculative_algorithm == "mtp" and config.num_page_override is not None
+        )
+        if config.moe_cache_auto and fixed_speculative_kv:
             from .cache_budget import minimum_staging_slots, expert_pool_bytes
             minimum = minimum_staging_slots(banks.sources, pools, config.model_config.num_experts,
                 buffers=2 if config.moe_prefill_overlap else 1, counts=self._moe_expert_counts,

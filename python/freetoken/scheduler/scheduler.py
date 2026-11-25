@@ -34,7 +34,7 @@ from .cache import CacheManager
 from .config import SchedulerConfig
 from .decode import DecodeManager
 from .io import SchedulerIOMixin
-from .mm import cut_image_spans, plan_mm_batch
+from .mm import cut_image_spans, make_mrope_positions, prepare_mm_batch
 from .prefill import ChunkedReq, PrefillManager
 from .status import SchedulerStatusReporter
 from .table import TableManager
@@ -950,7 +950,7 @@ class Scheduler(SchedulerIOMixin):
             self._gather_multimodal(batch)
         batch.positions = _make_positions(batch, self.device)
         if self._model_is_mrope:
-            batch.mrope_positions = _make_mrope_positions(batch, self.device)
+            batch.mrope_positions = make_mrope_positions(batch, self.device)
         input_mapping = _make_input_tuple(batch, self.device)
         write_mapping = None if batch.phase == "verify" else _make_write_tuple(batch, self.device)
         batch.out_loc = self.engine.page_table[input_mapping]
@@ -970,12 +970,7 @@ class Scheduler(SchedulerIOMixin):
 
     def _gather_multimodal(self, batch: Batch) -> None:
         """Plan the chunk's encoder jobs, gather rows and scatter rows over the batch; the engine runs them before the LM forward."""
-        jobs, plan, rows, block_ends = plan_mm_batch(batch.padded_reqs, self.engine.encoder_cache)
-        if plan:
-            batch.mm_encoder_jobs = jobs
-            batch.mm_gather_plan = plan
-            batch.mm_rows = torch.tensor(rows, dtype=torch.int64, pin_memory=True).to(self.device, non_blocking=True)
-            batch.mm_block_ends = torch.tensor(block_ends, dtype=torch.int32, pin_memory=True).to(self.device, non_blocking=True)
+        prepare_mm_batch(batch, self.engine.encoder_cache, self.device)
         if self._bidirectional_mm and not self._warned_cut_image and (cut := cut_image_spans(batch.padded_reqs)):
             # only a bidirectional image span loses context when cut, and only an image longer than the chunk still gets cut
             lo, hi = cut[0]
@@ -1030,28 +1025,6 @@ class Scheduler(SchedulerIOMixin):
         self.token_pool[output_mapping] = forward_output.next_tokens_gpu
         self.decode_manager.filter_reqs(forward_input.batch.reqs)
         return forward_output
-
-
-def _make_mrope_positions(batch: Batch, device: torch.device) -> torch.Tensor:
-    """[3, N] rope rows: an image request's prompt tokens use their precomputed columns, everything else is sequence index + per-request delta."""
-    needed = sum(r.extend_len for r in batch.padded_reqs)
-    host = torch.empty((3, needed), dtype=torch.int32, pin_memory=True)
-    offset = 0
-    for req in batch.padded_reqs:
-        length = req.extend_len
-        out = host[:, offset : offset + length]
-        full = req.mrope_positions_full
-        if full is not None and req.device_len <= full.shape[1]:
-            out.copy_(full[:, req.cached_len : req.device_len])
-        else:
-            row = torch.arange(
-                req.cached_len + req.mrope_delta,
-                req.device_len + req.mrope_delta,
-                dtype=torch.int32,
-            )
-            out.copy_(row.unsqueeze(0).expand(3, -1))
-        offset += length
-    return host.to(device, non_blocking=True)
 
 
 def _make_positions(batch: Batch, device: torch.device) -> torch.Tensor:

@@ -7,6 +7,7 @@ import torch
 
 from freetoken.attention.linear import FLAMetadata
 from freetoken.core import Batch
+from freetoken.scheduler.mm import decode_mrope_positions
 from freetoken.spec.mtp.tree_graph import TreeAttention, TreeVerifyCapture
 
 
@@ -86,6 +87,8 @@ class PreverifyTreeGraphs:
             batch.speculative_reference_math = engine.config.speculative_reference_math
             batch.speculative_row_mask = torch.zeros(bs * width, dtype=torch.bool, device=engine.device)
             attention = TreeVerifyCapture(engine, batch, width - 1, row_mask=batch.speculative_row_mask)
+            if engine.config.model_config.model_is_mrope:
+                batch.mrope_positions = torch.zeros(3, bs * width, dtype=torch.int32, device=engine.device)
             if engine.linear_state_pool is not None:
                 batch.fla_metadata = FLAMetadata(torch.arange(bs + 1, dtype=torch.int32,
                     device=engine.device) * width, attention.cache_indices,
@@ -112,6 +115,9 @@ class PreverifyTreeGraphs:
         for i, window in enumerate(windows):
             entry.mask[i * width:i * width + len(window.nodes)].fill_(True)
         entry.attention.stage(views, trees)
+        if entry.batch.mrope_positions is not None:
+            entry.batch.mrope_positions.copy_(decode_mrope_positions(
+                entry.batch.positions, entry.attention.attention.params[:, 2]))
         if entry.hints is not None:
             entry.hints.copy_(hints)
         with engine.model.forward_host_ctx(entry.batch, True):
@@ -134,7 +140,7 @@ class PreverifyTreeGraphs:
         key = "mtp", bs
         if key not in self.entries:
             attention = TreeAttention(engine, rows, 1, width)
-            batch = attention.batch([engine.dummy_req] * rows)
+            batch = attention.batch([engine.dummy_req] * rows, mrope=engine.config.model_config.model_is_mrope)
             batch.phase = "decode"
             batch.three_level_runtime, batch.online_spec_stage = True, "draft"
             batch.speculative_reference_math = engine.config.speculative_reference_math
@@ -178,6 +184,8 @@ class PreverifyTreeGraphs:
         entry.mask.zero_()
         entry.mask[:len(events)].fill_(True)
         entry.attention.stage(entry.paths, entry.depths, entry.slots, entry.mask)
+        if entry.batch.mrope_positions is not None:
+            entry.batch.mrope_positions.copy_(decode_mrope_positions(entry.batch.positions, entry.attention.params[:, 2]))
         with engine.model.forward_host_ctx(entry.batch, True):
             entry.graph.replay()
         self.record("graph_replays", phase)

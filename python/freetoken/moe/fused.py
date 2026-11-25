@@ -37,12 +37,14 @@ def fused_topk(
     topk: int,
     renormalize: bool,
     num_token_non_padded: torch.Tensor | None = None,
+    *,
+    expert_mask: torch.Tensor | None = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     assert hidden_states.shape[0] == gating_output.shape[0], "Number of tokens mismatch"
 
     from freetoken.kernel.triton.moe_router import fused_topk_softmax
 
-    return fused_topk_softmax(gating_output, topk, renormalize, num_token_non_padded)
+    return fused_topk_softmax(gating_output, topk, renormalize, num_token_non_padded, expert_mask=expert_mask)
 
 
 def moe_align_block_size(

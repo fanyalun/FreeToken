@@ -41,6 +41,19 @@ def resolve_speculative_config(config):
         config.speculative_mode != "three_level_gpu" or not config.speculative_token_map
     ):
         raise ValueError("Pre-Verify token mapping requires three_level_gpu and speculative_token_map")
+    cache_prior = config.speculative_preverify_policy == "cache_prior"
+    cache_prior_options = (config.speculative_cache_prior_strength != 0.0
+                           or config.speculative_cache_prior_protected != 0
+                           or config.speculative_cache_prior_calibration is not None)
+    if cache_prior and config.speculative_mode != "three_level_gpu":
+        raise ValueError("Cache-Prior requires speculative_mode=three_level_gpu")
+    if cache_prior_options and not cache_prior:
+        raise ValueError("Cache-Prior settings require the cache_prior policy")
+    moe_spec = config.speculative_preverify_policy == "moe_spec"
+    if moe_spec and config.speculative_mode != "three_level_gpu":
+        raise ValueError("MoE-Spec requires speculative_mode=three_level_gpu")
+    if (config.speculative_moe_spec_budget is not None or config.speculative_moe_spec_keep_hits) and not moe_spec:
+        raise ValueError("MoE-Spec options require the moe_spec policy")
     if config.speculative_mode is None:
         if (config.speculative_eagle_topk != 1 or config.speculative_num_draft_tokens is not None) and config.speculative_algorithm != "mtp":
             raise ValueError("tree parameters require speculative_algorithm=mtp or speculative_mode=three_level_gpu")
@@ -155,12 +168,26 @@ def resolve_speculative_config(config):
         raise ValueError("speculative_skip_last_preverify must be boolean")
     if type(config.speculative_submit_tokens) is not int or config.speculative_submit_tokens < 0:
         raise ValueError("speculative_submit_tokens must be nonnegative")
-    from freetoken.moe.preverify_policy import PreverifyPolicy
+    from freetoken.moe.preverify_policy import PreverifyPolicy, validate_cache_prior
     PreverifyPolicy(top_k=h, replacement=config.speculative_preverify_replacement)
-    if config.speculative_preverify_policy not in ("fixed_topk", "modes"):
+    if config.speculative_preverify_policy not in ("fixed_topk", "modes", "cache_prior", "moe_spec"):
         raise ValueError("invalid Pre-Verify policy")
     if bool(config.speculative_modes_calibration) != (config.speculative_preverify_policy == "modes"):
         raise ValueError("MoDES policy requires a calibration asset")
+    if cache_prior:
+        validate_cache_prior(config.speculative_cache_prior_strength, config.speculative_cache_prior_protected,
+                             config.speculative_preverify_replacement)
+        if config.speculative_cache_prior_strength and not config.speculative_cache_prior_calibration:
+            raise ValueError("Cache-Prior requires a calibration asset")
+    if moe_spec:
+        budget = config.speculative_moe_spec_budget
+        if type(config.speculative_moe_spec_keep_hits) is not bool:
+            raise ValueError("MoE-Spec keep-hits must be boolean")
+        minimum = 0 if config.speculative_moe_spec_keep_hits else 1
+        if type(budget) is not int or budget < minimum:
+            raise ValueError("MoE-Spec needs a nonnegative budget with keep-hits or a positive budget otherwise")
+        if config.speculative_preverify_replacement != "zero":
+            raise ValueError("MoE-Spec requires zero replacement")
     for name in ("speculative_prefetch_layer_experts", "speculative_verify_prefetch_layer_experts",
                  "speculative_prefetch_gap_capacity"):
         value = getattr(config, name)

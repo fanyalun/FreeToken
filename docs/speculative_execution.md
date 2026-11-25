@@ -69,7 +69,7 @@ use eager execution. Ordinary MTP batches both draft beams and target verificati
 temperature/top-k/top-p sampler, including penalties computed only along each
 node's ancestry; it requires FP32 recurrent states. Draft beams use separate
 temporary KV arenas outside the target's pages. Three-level MTP retains its
-BF16, text-only, greedy and batched online constraints. Three-level trees still use
+BF16 and greedy decoding constraints. Three-level Draft trees still use
 eager execution; its CUDA Graphs require K=1. This does not reproduce SGLang's complete scheduling,
 graph execution, or speculative rejection sampler, so speedups must be measured
 on the intended workload.
@@ -156,17 +156,26 @@ selection, budget pruning and output stopping stay outside the graphs. Set
 
 ### Three-level runtime
 
-The three-level entry point is `Engine.generate_speculative` with
-`speculative_mode="three_level_gpu"`. Its current scope is text-only
-Qwen3.5/3.6 MoE native MTP, BF16 execution, TP1, greedy
-decoding, Triton attention, and page size 1. The first real-checkpoint validation
-target is `Qwen/Qwen3.6-35B-A3B` in BF16.
+Set `speculative_mode="three_level_gpu"` for Qwen3.5/3.6 MoE native MTP with
+BF16 execution, TP1, greedy decoding, Triton attention, and page size 1. The
+runtime accepts text and image prompts on checkpoints that include the vision
+tower. Offload and Hybrid share the image prefill path. The input token limit
+counts expanded image tokens. Use `--image-max-tokens` to set a per-image budget
+and `--text-model-only` to serve text alone.
+
+During prefill, the draft builds its KV using the Target hidden state at each
+position and the next token's embedding, including the encoded image rows. The
+generated tokens inherit the request's mRoPE offset in every decoding stage.
+
+The HTTP APIs use their regular image content parts. `LLM.generate` and the
+single-request `Engine.generate_speculative` API accept raw image bytes in
+placeholder order through `images=`. `LLM.generate` takes one list per prompt.
 
 | Capability | Behavior |
 | --- | --- |
 | Offload three-level decoding | GPU expert execution with host-to-GPU expert fetches, repeated Draft/Pre-Verify rounds, and one whole-window Full Verify. |
 | Hybrid three-level decoding | CPU/GPU expert partitioning within configured Pre-Verify and Full Verify phases. The full Target remains the authority for final acceptance. |
-| Configurable Pre-Verify | Fixed top-h plus ready cache hits, or MoDES with a compatible calibration asset; omitted routes use zero or identity replacement. |
+| Configurable Pre-Verify | Fixed top-h plus ready cache hits, MoDES plus ready hits, Cache-Prior reranking, or MoE-Spec expert budgeting. Fixed top-h and MoDES use zero or identity replacement for omitted routes. |
 | Three-level prefetch | Separate Pre-Verify layer quotas, Full Verify layer quotas, and gap capacity, with prediction references and demand protection. |
 | Three-level CUDA Graphs | Online chain verification/reconciliation default to each stage's maximum width, with persistent buffers and commit graphs. Offline execution retains exact inner/outer widths. Terminal Draft plus Full Verify graphs are captured only when skipping the last Pre-Verify is explicitly enabled. Eager execution remains selectable. |
 
@@ -234,7 +243,7 @@ guaranteed.
 For example:
 
 ```bash
-ft serve --model-path /path/to/Qwen3.6-35B-A3B --text-model-only \
+ft serve --model-path /path/to/Qwen3.6-35B-A3B --moe-strategy offload \
   --speculative-mode three_level_gpu --speculative-graph full \
   --speculative-depth 3 --speculative-max-loops 4 --speculative-eagle-topk 1 \
   --max-running-requests 4 \
@@ -293,7 +302,7 @@ capture behavior.
 | `speculative_max_loops` | 4 Draft/Pre-Verify rounds, unless EOS, cancellation or capacity ends the window earlier. |
 | `speculative_skip_last_preverify` | `False`; the last planned round keeps Pre-Verify. `True` explicitly restores the raw Draft tail. |
 | `speculative_submit_tokens` | 0 selects the loop/depth window bound. Depth 3 and four loops allow up to 17 Full Verify rows, including the anchor (16 rows when skipping the last Pre-Verify). |
-| `speculative_preverify_policy` | `"fixed_topk"`; `"modes"` requires `speculative_modes_calibration`. |
+| `speculative_preverify_policy` | `"fixed_topk"` by default. `"modes"` requires `speculative_modes_calibration`. `"cache_prior"` reselects experts using ready cache slots. `"moe_spec"` requires `speculative_moe_spec_budget`. |
 | `speculative_preverify_replacement` | `"zero"`; `"identity"` is also available. |
 | `speculative_graph` | Tree MTP defaults to `"eager"`. With K=1, defaults to `"full"` unless CUDA Graphs are disabled. |
 | `speculative_graph_widths` | `None`: online chain verification/reconciliation use only the stage maximum. A positive integer list explicitly overrides this with custom buckets; the stage maximum is always included. |
@@ -302,6 +311,36 @@ capture behavior.
 | `speculative_max_input_tokens` / `speculative_max_output_tokens` | 4096 / 1024; determine initialized request capacity. |
 | `speculative_token_map` | `None`, disabled. |
 | `speculative_preverify_token_map` | `False`; opt in to sharing the Draft token map with Pre-Verify. |
+
+Select the policy with `--speculative-preverify-policy`. Fixed top-h uses
+`--speculative-preverify-top-h`, where zero keeps only ready cache hits.
+MoDES uses a checkpoint-bound JSON asset
+passed via `--speculative-modes-calibration`. It thresholds the product of a
+route weight and its layer importance, then includes ready cache hits.
+The policy benchmark fits the threshold on all native routes before applying
+the cache hit rule. For example, `h=4` targets 50% threshold-only skipping.
+
+Cache-Prior uses `--speculative-cache-prior-strength` to scale a per-layer
+logit range from `--speculative-cache-prior-calibration`. It preserves the
+number of native top experts given by `--speculative-cache-prior-protected`
+and biases ready experts when selecting the rest. The selected expert
+weights use the original logits. A strength of zero
+uses native routing. Full Verify always uses the native router.
+
+MoE-Spec uses `--speculative-moe-spec-budget` to cap the number of distinct
+routed experts in one layer of a Pre-Verify forward. It sums full router
+softmax probabilities across valid rows, selects the top `B` experts, and
+routes each row to its top `k` within that set with normalized weights.
+This implements the router-based substitution variant. Use `k <= B <= N`,
+where `k` is the native per-token width and `N` is the expert count. The
+expert cache serves hits for the selected experts. Draft, prefill, and Full
+Verify use native routing. [MoE-Spec paper](https://arxiv.org/html/2602.16052#S3.SS3)
+
+Add `--speculative-moe-spec-keep-hits` to include every ready cache expert in
+the shortlist after ranking. The resulting set can contain at most `B`
+non-ready experts. The budget can start at zero. Each token uses up to its
+native `k` routes and renormalizes the available weights. An empty shortlist
+contributes zero from the routed experts.
 
 Prefetch quotas default to automatic estimates from the same `ft bench bw`
 profile used by Hybrid. The BF16 probe measures only the maximum flattened

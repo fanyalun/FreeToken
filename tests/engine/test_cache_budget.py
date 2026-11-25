@@ -374,6 +374,26 @@ def test_engine_resolve_auto_moe_cache_size_maps_kwargs():
     assert size == 5
 
 
+def test_fixed_mtp_budget_reserves_target_and_draft_pages_before_expert_slots():
+    from freetoken.engine.engine import Engine
+
+    engine = Engine.__new__(Engine)
+    engine.config = SimpleNamespace(
+        model_config=SimpleNamespace(linear_attention_group=lambda: None),
+        max_seq_len=30, num_page_override=30, page_size=1, decode_rows_per_req=4,
+        memory_ratio=0.9, moe_cache_auto=True, speculative_algorithm="mtp",
+    )
+    engine._baseline_free = 10_000
+    engine._weights_bytes = 3_000
+    engine._pool_cls = SimpleNamespace(kv_cost=lambda config: (100, 1_000, 1, 0))
+    engine.spec = SimpleNamespace(budget=lambda config: (300, 20))
+
+    slots = engine._plan_speculative_memory(minimum=4, maximum=40, slot_bytes=100)
+
+    # 9,000 - 3,000 weights - 31 * (100 + 20) KV - (1,000 + 300) workspace = 980 bytes.
+    assert slots == 9
+
+
 # ---------------------------------------------------------------------------
 # offload-cache sizing guard + auto-resolution (_require_offload_cache_size / _adjust_config),
 # the floor rule compute_cache_floors documents above.

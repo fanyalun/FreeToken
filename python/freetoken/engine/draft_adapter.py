@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import torch
 
+from freetoken.core import get_global_ctx
 from freetoken.layers import BaseOP
+from freetoken.models.blocks import embed_input_ids
 from freetoken.models.qwen3_5_moe.mtp import Qwen3_5MTPDraft
 from freetoken.spec.mtp.proposer import with_resident_moe
 
@@ -21,7 +23,7 @@ class NativeMTPAdapter(BaseOP):
     def forward(self, input_ids: torch.Tensor, target_hidden: torch.Tensor):
         if input_ids.numel() != target_hidden.shape[0]:
             raise ValueError("MTP requires one shifted token per target hidden row")
-        embeds = self._draft.embed_tokens.forward(input_ids)
+        embeds = embed_input_ids(self._draft.embed_tokens, input_ids, get_global_ctx().batch)
         return self._draft.forward_hidden(embeds, target_hidden)
 
     def logits(self, hidden: torch.Tensor) -> torch.Tensor:

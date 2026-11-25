@@ -22,10 +22,102 @@ STAT_NAMES = (
     "preverify_threshold_retained_routes", "preverify_extra_hit_routes",
     "target_predicted_expert_intersection", "preverify_predicted_unique_experts",
     "demand_prediction_reclaims", "prefetch_prediction_reclaims", "cache_conflict_windows",
+    "cce_native_routes", "cce_replaced_routes", "cce_ready_routes",
+    "moe_spec_layer_calls", "moe_spec_unique_experts", "moe_spec_budget_violations", "moe_spec_cold_experts",
 )
 
 BYTE_NAMES = ("preverify_demand_loads", "verify_demand_loads", "layer_prefetch_loads",
               "gap_prefetch_loads", "verify_prefetch_loads", "target_timely_prefetch", "verify_prefetch_used")
+
+_CCE_NATIVE = tl.constexpr(STAT_NAMES.index("cce_native_routes"))
+_CCE_REPLACED = tl.constexpr(STAT_NAMES.index("cce_replaced_routes"))
+_CCE_READY = tl.constexpr(STAT_NAMES.index("cce_ready_routes"))
+_MOE_SPEC_CALLS = tl.constexpr(STAT_NAMES.index("moe_spec_layer_calls"))
+_MOE_SPEC_UNIQUE = tl.constexpr(STAT_NAMES.index("moe_spec_unique_experts"))
+_MOE_SPEC_VIOLATIONS = tl.constexpr(STAT_NAMES.index("moe_spec_budget_violations"))
+_MOE_SPEC_COLD = tl.constexpr(STAT_NAMES.index("moe_spec_cold_experts"))
+
+
+@triton.jit
+def _moe_spec_shortlist(logits, shortlist, valid_rows, row_mask, stride_row, stride_expert,
+                        ROWS: tl.constexpr, EXPERTS: tl.constexpr, BUDGET: tl.constexpr,
+                        BLOCK_ROWS: tl.constexpr, BLOCK_EXPERTS: tl.constexpr,
+                        mapping=None, pending=None):
+    experts = tl.arange(0, BLOCK_EXPERTS)
+    ranked = experts
+    if BUDGET:
+        score = tl.full((BLOCK_EXPERTS,), 0, tl.float32)
+        for tile in range(tl.cdiv(ROWS, BLOCK_ROWS)):
+            rows = tile * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+            valid = rows < ROWS
+            if valid_rows is not None:
+                valid &= rows < tl.load(valid_rows)
+            if row_mask is not None:
+                valid &= tl.load(row_mask + rows, rows < ROWS, False)
+            present = valid[:, None] & (experts[None, :] < EXPERTS)
+            raw = tl.load(logits + rows[:, None] * stride_row + experts[None, :] * stride_expert,
+                          present, 0).to(tl.float32)
+            raw = tl.where(experts[None, :] < EXPERTS, raw, -float("inf"))
+            mass = tl.exp(raw - tl.max(raw, 1)[:, None])
+            probabilities = mass / tl.sum(mass, 1)[:, None]
+            score += tl.sum(tl.where(present & (probabilities == probabilities), probabilities, 0.0), 0)
+        # Nonnegative float bit order matches probability order. Lower IDs win ties.
+        key = (score.to(tl.uint32, bitcast=True).to(tl.uint64) << 32) | (BLOCK_EXPERTS - 1 - experts).to(tl.uint64)
+        ordered = tl.sort(key, descending=True)
+        ranked = BLOCK_EXPERTS - 1 - ordered.to(tl.uint32).to(tl.int32)
+    keep = experts < BUDGET
+    if mapping is not None:
+        slot = tl.load(mapping + ranked, ranked < EXPERTS, -1)
+        keep |= (slot >= 0) & (tl.load(pending + slot, slot >= 0, 1) == 0)
+    tl.store(shortlist + ranked, keep, ranked < EXPERTS)
+
+
+@triton.jit(do_not_specialize=["layer"])
+def _rerank_cache_prior(logits, weights, ids, mapping, pending, biases, stats, layer,
+                        stride_row, stride_expert, valid_rows, row_mask,
+                        EXPERTS: tl.constexpr, BLOCK: tl.constexpr, TOP_K: tl.constexpr,
+                        PROTECTED: tl.constexpr, RENORMALIZE: tl.constexpr):
+    row = tl.program_id(0)
+    valid = row >= 0
+    if valid_rows is not None:
+        valid &= row < tl.load(valid_rows)
+    if row_mask is not None:
+        valid &= tl.load(row_mask + row)
+    if valid:
+        experts = tl.arange(0, BLOCK)
+        lanes = tl.arange(0, TOP_K)
+        native = tl.load(ids + row * TOP_K + lanes)
+        raw = tl.load(logits + row * stride_row + experts * stride_expert,
+                      experts < EXPERTS, -float("inf")).to(tl.float32)
+        slots = tl.load(mapping + layer * EXPERTS + experts, experts < EXPERTS, -1)
+        ready = (slots >= 0) & (tl.load(pending + slots, slots >= 0, 1) == 0)
+        ranked = raw + tl.where(ready, tl.load(biases + layer), 0.0)
+        ranked = tl.where(ranked == ranked, ranked, -1e30)
+        ranked = tl.where(experts < EXPERTS, ranked, -float("inf"))
+        selected = native
+        if PROTECTED:
+            protected = tl.sum(((experts[:, None] == native[None, :]) &
+                                (lanes[None, :] < PROTECTED)).to(tl.int32), 1) > 0
+            ranked = tl.where(protected, -float("inf"), ranked)
+        for rank in tl.static_range(PROTECTED, TOP_K):
+            maximum = tl.max(ranked, 0)
+            winner = tl.min(tl.where((ranked == maximum) & (experts < EXPERTS), experts, BLOCK), 0)
+            selected = tl.where(lanes == rank, winner, selected)
+            ranked = tl.where(experts == winner, -float("inf"), ranked)
+        in_native = tl.sum((selected[:, None] == native[None, :]).to(tl.int32), 1) > 0
+        replaced = tl.sum((~in_native).to(tl.int32), 0)
+        if replaced > 0:
+            # Cache bias changes selection only. Keep native math when the set is unchanged.
+            chosen = tl.gather(raw, selected, 0)
+            normalized = tl.exp(chosen - tl.max(raw, 0))
+            if RENORMALIZE:
+                normalizer = tl.sum(normalized, 0)
+            else:
+                normalizer = tl.sum(tl.exp(raw - tl.max(raw, 0)), 0)
+            normalized /= tl.where(normalizer > 0.0, normalizer, 1.0)
+            tl.store(weights + row * TOP_K + lanes, normalized)
+            tl.store(ids + row * TOP_K + lanes, selected)
+            tl.atomic_add(stats + _CCE_REPLACED, replaced)
 
 
 @triton.jit
@@ -47,7 +139,8 @@ def _plan(ids, weights, mapping, pending, refs, history, ready_history, widths, 
           verify_prefetched=None, POLICY: tl.constexpr = False, RETAIN_TOPK: tl.constexpr = 4,
           importance=None, TAU: tl.constexpr = 0.0, RETAIN_ROUTES: tl.constexpr = True,
           selected_mask=None, transfer_bytes=None, EXPERT_BYTES: tl.constexpr = 0, layer_transfer_bytes=None,
-          row_mask=None):
+          row_mask=None, CACHE_PRIOR: tl.constexpr = False, MOE_SPEC_BUDGET: tl.constexpr = -1,
+          MOE_SPEC_KEEP_HITS: tl.constexpr = False):
     k = tl.arange(0, N)
     rows = ROWS if valid_rows is None else tl.load(valid_rows)
     valid = k < rows * TOPK
@@ -55,6 +148,10 @@ def _plan(ids, weights, mapping, pending, refs, history, ready_history, widths, 
         valid &= tl.load(row_mask + k // TOPK, k < ROWS * TOPK, False)
     e = tl.load(ids + k, valid, 0)
     w = tl.load(weights + k, valid, 0)
+    valid_native = valid
+    if PREVERIFY and MOE_SPEC_KEEP_HITS:
+        valid &= e >= 0
+        e = tl.where(valid, e, 0)
     loop = tl.load(cursor)
     owner = LAYER * EXPERTS + e
     slot = tl.load(mapping + owner, valid, -1)
@@ -69,6 +166,15 @@ def _plan(ids, weights, mapping, pending, refs, history, ready_history, widths, 
         old = tl.load(history + base + k, k < INNER_ROWS * TOPK, -1)
         old_count = tl.histogram(old, E, mask=old >= 0)
         new_count = tl.histogram(e, E, mask=valid)
+        if MOE_SPEC_BUDGET >= 0:
+            unique = tl.sum((new_count > 0).to(tl.int32), 0)
+            cold = tl.histogram(e, E, mask=valid & ~ready)
+            cold_unique = tl.sum((cold > 0).to(tl.int32), 0)
+            budgeted = cold_unique if MOE_SPEC_KEEP_HITS else unique
+            tl.atomic_add(stats + _MOE_SPEC_CALLS, 1)
+            tl.atomic_add(stats + _MOE_SPEC_UNIQUE, unique)
+            tl.atomic_add(stats + _MOE_SPEC_COLD, cold_unique)
+            tl.atomic_add(stats + _MOE_SPEC_VIOLATIONS, (budgeted > MOE_SPEC_BUDGET).to(tl.int32))
         value = tl.load(refs + LAYER * EXPERTS + experts, experts < EXPERTS, 0)
         tl.store(refs + LAYER * EXPERTS + experts,
                  value + new_count - old_count if RETAIN_ROUTES else 0, experts < EXPERTS)
@@ -82,7 +188,11 @@ def _plan(ids, weights, mapping, pending, refs, history, ready_history, widths, 
         better = ((neighbor_weights > w[:, None])
                   | ((neighbor_weights == w[:, None]) & (columns[None, :] < (k % TOPK)[:, None])))
         rank = tl.sum((better & neighbor_valid).to(tl.int32), 1)
-        if POLICY:
+        if CACHE_PRIOR:
+            threshold_keep = valid
+            tl.atomic_add(stats + _CCE_NATIVE, tl.sum(valid.to(tl.int32), 0))
+            tl.atomic_add(stats + _CCE_READY, tl.sum(ready.to(tl.int32), 0))
+        elif POLICY:
             threshold_keep = valid & (w.to(tl.float32) * tl.load(importance + LAYER) >= TAU)
         else:
             threshold_keep = valid & (rank < RETAIN_TOPK)
@@ -113,7 +223,7 @@ def _plan(ids, weights, mapping, pending, refs, history, ready_history, widths, 
         retained = tl.gather(count, e, 0)
         tl.atomic_min(queue + owner, k + LAYER * MAX_ROWS * TOPK,
                       valid & (retained == 0) & (slot < 0))
-        tl.atomic_add(stats + 2, tl.sum(valid.to(tl.int32), 0))
+        tl.atomic_add(stats + 2, tl.sum(valid_native.to(tl.int32), 0))
         tl.atomic_add(stats + 3, tl.sum(keep.to(tl.int32), 0))
     else:
         tl.atomic_add(stats + 26, tl.sum((actual & predicted_active).to(tl.int32), 0))
@@ -414,6 +524,7 @@ def _resolve(mapping, pending, local_ids, slots, weights, plan_slots, plan_count
     if valid_rows is not None:
         valid &= k < tl.load(valid_rows) * TOPK
     e = tl.load(local_ids + k, valid, 0)
+    valid &= e >= 0
     slot = tl.load(mapping + LAYER * EXPERTS + e, valid, -1)
     w = tl.load(weights + k, valid, 0)
     fallback = tl.min(tl.where(valid & (slot >= 0), slot, 2147483647), 0)
@@ -635,7 +746,7 @@ class GPUExpertCache:
                  prefetch_rates=None, auto_prefetch=(False, False, False)):
         from .preverify_policy import PreverifyPolicy
         if preverify_top_k is not None:
-            if type(preverify_top_k) is not int or not 1 <= preverify_top_k <= top_k:
+            if type(preverify_top_k) is not int or not 0 <= preverify_top_k <= top_k:
                 raise ValueError("Pre-Verify top-k must fit the native routing width")
             if preverify_policy is not None and preverify_policy.top_k != preverify_top_k:
                 raise ValueError("Pre-Verify top-k conflicts with policy")
@@ -646,6 +757,25 @@ class GPUExpertCache:
             raise ValueError("identity replacement requires original expert weights")
         if self.preverify_policy.kind == "modes" and len(self.preverify_policy.importance) != cache.num_layers:
             raise ValueError("MoDES layer coverage mismatch")
+        self.cache_prior_bias = None
+        if self.preverify_policy.kind == "cache_prior":
+            strength = self.preverify_policy.cache_prior_strength
+            ranges = self.preverify_policy.logit_ranges
+            if top_k != 8 or renormalize:
+                raise ValueError("Cache-Prior requires native top-8 routing and native mixing weights")
+            if strength:
+                if len(ranges) != cache.num_layers:
+                    raise ValueError("Cache-Prior layer coverage mismatch")
+                self.cache_prior_bias = torch.tensor([strength * x for x in ranges],
+                                                     dtype=torch.float32, device=cache.device)
+        self.moe_spec_budget = self.preverify_policy.moe_spec_budget
+        self.moe_spec_keep_hits = self.preverify_policy.moe_spec_keep_hits
+        self._moe_spec_mask = None
+        if self.preverify_policy.kind == "moe_spec":
+            if self.preverify_top_k != top_k or self.moe_spec_budget > cache.num_experts:
+                raise ValueError("MoE-Spec budget must fit native routing and the expert count")
+            if self.moe_spec_budget < cache.num_experts:
+                self._moe_spec_mask = torch.empty(cache.num_experts, dtype=torch.bool, device=cache.device)
         self.importance = torch.tensor(self.preverify_policy.importance or (1.0,) * cache.num_layers,
                                        dtype=torch.float32, device=cache.device)
         if (cache.device.type != "cuda" or cache.decode_target not in ("gpu", "hybrid")
@@ -962,6 +1092,42 @@ class GPUExpertCache:
                 if quota:
                     self.join_verify(li)
 
+    @property
+    def cache_prior_active(self):
+        return (self.phase == "preverify" and self.cache_prior_bias is not None
+                and self.preverify_policy.cache_prior_protected < self.top_k)
+
+    def rerank_cache_prior(self, layer, logits, weights, ids):
+        c, li = self.cache, layer.layer_id
+        if logits is None or logits.shape != (ids.shape[0], c.num_experts):
+            raise ValueError("Cache-Prior needs the original router logits")
+        _rerank_cache_prior[(ids.shape[0],)](
+            logits, weights, ids, c.slot_for_id, self.pool_pending[c.pool_of_layer[li]],
+            self.cache_prior_bias, self.counters, li, logits.stride(0), logits.stride(1),
+            self.valid_rows, getattr(get_active_batch(), "speculative_row_mask", None),
+            c.num_experts, triton.next_power_of_2(c.num_experts), self.top_k,
+            self.preverify_policy.cache_prior_protected, layer.renormalize, num_warps=1,
+        )
+
+    @property
+    def moe_spec_active(self):
+        return self.phase == "preverify" and self._moe_spec_mask is not None
+
+    def moe_spec_shortlist(self, layer, logits):
+        if logits is None or logits.ndim != 2 or logits.shape[1] != self.cache.num_experts:
+            raise ValueError("MoE-Spec needs the full softmax router logits")
+        rows, experts = logits.shape
+        c = self.cache
+        mapping = c.slot_for_id[layer] if self.moe_spec_keep_hits else None
+        pending = self.pool_pending[c.pool_of_layer[layer]] if self.moe_spec_keep_hits else None
+        _moe_spec_shortlist[(1,)](
+            logits, self._moe_spec_mask, self.valid_rows, getattr(get_active_batch(), "speculative_row_mask", None),
+            logits.stride(0), logits.stride(1), rows, experts, self.moe_spec_budget,
+            min(8, triton.next_power_of_2(rows)), triton.next_power_of_2(experts),
+            mapping, pending, num_warps=4,
+        )
+        return self._moe_spec_mask
+
     def route(self, layer, hidden, weights, ids):
         c, li, rows = self.cache, layer.layer_id, hidden.shape[0]
         pool = c.pool_of_layer[li]
@@ -995,7 +1161,10 @@ class GPUExpertCache:
             self.importance, self.preverify_policy.tau, RETAIN_ROUTES=self.retain_routes,
             selected_mask=self.route_masks[key], transfer_bytes=self.transfer_bytes, EXPERT_BYTES=self.expert_bytes[li],
             layer_transfer_bytes=self.layer_transfer_bytes[li],
-            row_mask=getattr(get_active_batch(), "speculative_row_mask", None))
+            row_mask=getattr(get_active_batch(), "speculative_row_mask", None),
+            CACHE_PRIOR=self.preverify_policy.kind == "cache_prior",
+            MOE_SPEC_BUDGET=self.moe_spec_budget if self.moe_spec_budget is not None else -1,
+            MOE_SPEC_KEEP_HITS=self.moe_spec_keep_hits)
         identity = None
         if self.phase == "preverify" and self.preverify_policy.replacement == "identity":
             # Snapshot the contribution before Hybrid rewrites selected weights or GEMM overwrites hidden.

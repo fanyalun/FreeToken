@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, List, Tuple
 
+import torch
+
 from freetoken.utils import align_down
 
 if TYPE_CHECKING:
@@ -64,7 +66,7 @@ def plan_mm_chunk(
     return jobs, plan
 
 
-def plan_mm_batch(reqs, encoder_cache: EncoderCache | None) -> tuple[List[MMItem], List[Tuple[int, int, int, int, int, int]], List[int], List[int]]:
+def plan_mm_batch(reqs, encoder_cache: EncoderCache | None, *, token_shift: int = 0) -> tuple[List[MMItem], List[Tuple[int, int, int, int, int, int]], List[int], List[int]]:
     """Jobs, plan, the batch rows of every gathered embedding row and, per batch token, the end of the image span holding it (0 for text), over the reqs in batch order (each spans [cached_len, device_len))."""
     jobs: List[MMItem] = []
     plan: List[Tuple[int, int, int, int, int, int]] = []
@@ -73,7 +75,8 @@ def plan_mm_batch(reqs, encoder_cache: EncoderCache | None) -> tuple[List[MMItem
     offset = 0
     for req in reqs:
         if req.mm_items:
-            req_jobs, req_plan = plan_mm_chunk(req.uid, req.mm_items, req.cached_len, req.device_len, encoder_cache)
+            start, end = req.cached_len + token_shift, req.device_len + token_shift
+            req_jobs, req_plan = plan_mm_chunk(req.uid, req.mm_items, start, end, encoder_cache)
             jobs.extend(req_jobs)
             plan.extend(req_plan)
             for _, _, row_lo, row_hi, _, pos in req_plan:
@@ -82,10 +85,48 @@ def plan_mm_batch(reqs, encoder_cache: EncoderCache | None) -> tuple[List[MMItem
                 block_ends = [0] * sum(r.extend_len for r in reqs)
             for item in req.mm_items:
                 for span_lo, span_hi in item.offsets:
-                    for i in range(max(span_lo, req.cached_len), min(span_hi, req.device_len)):
-                        block_ends[offset + i - req.cached_len] = span_hi
+                    for i in range(max(span_lo, start), min(span_hi, end)):
+                        block_ends[offset + i - start] = span_hi
         offset += req.extend_len
     return jobs, plan, rows, block_ends
 
 
-__all__ = ["cut_image_spans", "mm_chunk_end", "mm_rows_after", "plan_mm_batch", "plan_mm_chunk"]
+def prepare_mm_batch(batch, encoder_cache, device, *, token_shift: int = 0) -> None:
+    jobs, plan, rows, block_ends = plan_mm_batch(batch.padded_reqs, encoder_cache, token_shift=token_shift)
+    if plan:
+        batch.mm_encoder_jobs = jobs
+        batch.mm_gather_plan = plan
+        batch.mm_rows = torch.tensor(rows, dtype=torch.int64, pin_memory=True).to(device, non_blocking=True)
+        batch.mm_block_ends = torch.tensor(block_ends, dtype=torch.int32, pin_memory=True).to(device, non_blocking=True)
+
+
+def make_mrope_positions(batch, device: torch.device) -> torch.Tensor:
+    """[3, N] RoPE rows: image prompts supply exact columns, then decode uses index + delta."""
+    needed = sum(r.extend_len for r in batch.padded_reqs)
+    host = torch.empty((3, needed), dtype=torch.int32, pin_memory=True)
+    offset = 0
+    for req in batch.padded_reqs:
+        length = req.extend_len
+        out = host[:, offset : offset + length]
+        full = req.mrope_positions_full
+        prompt_end = min(req.device_len, full.shape[1]) if full is not None else req.cached_len
+        prompt_rows = max(0, prompt_end - req.cached_len)
+        if prompt_rows:
+            out[:, :prompt_rows].copy_(full[:, req.cached_len : prompt_end])
+        if prompt_rows < length:
+            row = torch.arange(req.cached_len + prompt_rows + req.mrope_delta,
+                               req.device_len + req.mrope_delta, dtype=torch.int32)
+            out[:, prompt_rows:].copy_(row.expand(3, -1))
+        offset += length
+    return host.to(device, non_blocking=True)
+
+
+def decode_mrope_positions(positions: torch.Tensor, deltas: torch.Tensor) -> torch.Tensor:
+    """Apply one request delta across its rows while leaving attention's logical positions intact."""
+    shifted = positions.view(deltas.numel(), -1) + deltas.view(-1, 1)
+    # Masked tree rows have logical position zero but still pass through RoPE.
+    return shifted.clamp_min_(0).flatten().expand(3, -1).contiguous()
+
+
+__all__ = ["cut_image_spans", "decode_mrope_positions", "make_mrope_positions", "mm_chunk_end",
+           "mm_rows_after", "plan_mm_batch", "plan_mm_chunk", "prepare_mm_batch"]

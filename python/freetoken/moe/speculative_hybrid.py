@@ -23,6 +23,7 @@ def _partition(mapping, owners, usage, clock_ptr, refs, pending, ids, weights,
     if row_mask is not None:
         route_valid &= tl.load(row_mask + r // TOPK, r < ROWS * TOPK, False)
     route_ids = tl.load(ids + r, route_valid, 0)
+    route_valid &= route_ids >= 0
     route_weights = tl.load(weights + r, r < ROWS * TOPK, 0)
     counts = tl.histogram(route_ids, E, mask=route_valid & (route_weights != 0))
     slots = tl.load(mapping + LAYER * EXPERTS + e, e < EXPERTS, -1)

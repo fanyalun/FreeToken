@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import dataclass, field
 import os
 import time
@@ -13,6 +14,7 @@ from freetoken.attention.linear import FLAMetadata, build_fla_metadata
 from freetoken.attention.triton import TritonMetadata
 from freetoken.core import Batch, Req, SamplingParams
 from freetoken.models.qwen3_5_moe.speculative_state import QwenGDNVerifyState
+from freetoken.scheduler.mm import make_mrope_positions, mm_rows_after, prepare_mm_batch
 from .speculative import Proposal, VerifyResult, SpeculativeFrontier, SpeculativeCoordinator, greedy_commit
 from .speculative_state import TargetStateAdapter
 
@@ -159,6 +161,8 @@ class QwenMTPRunner:
         from .baseline_sd import is_online_sd
         self.online = is_online_sd(engine.config)
         self.table_idx = 0
+        self.mrope_delta = 0
+        self._mm_input = None
         self.reserve_online = None
         self.fixed_mapping = bool(engine.config.speculative_mtp_depth) and not self.online
         self.active = False
@@ -230,6 +234,9 @@ class QwenMTPRunner:
             return self._decode_batch(ids, start, state)
         if prefill:
             reqs = [self._req(start, start + n)]
+            if self._mm_input is not None:
+                reqs[0].mm_items = self._mm_input.mm_items
+                reqs[0].mrope_positions_full = self._mm_input.mrope_positions
         else:
             reqs = [self._req(start + i, start + i + 1) for i in range(n)]
         batch = Batch(reqs=reqs, phase="prefill" if prefill else "decode")
@@ -237,6 +244,8 @@ class QwenMTPRunner:
         batch.padded_reqs = reqs
         batch.input_ids = ids.to(device=self.engine.device, dtype=torch.int32)
         batch.positions = torch.arange(start, start + n, dtype=torch.int32, device=self.engine.device)
+        if self.engine.config.model_config.model_is_mrope:
+            batch.mrope_positions = make_mrope_positions(batch, self.engine.device)
         batch.out_loc = self.engine.page_table[self.table_idx, start:start + n]
         batch.linear_table_idx = torch.ones(n, dtype=torch.int32, device=self.engine.device)
         batch.fla_metadata = build_fla_metadata(batch, self.engine.device, self.engine.linear_state_pool)
@@ -268,6 +277,8 @@ class QwenMTPRunner:
             batch.padded_reqs = reqs
             batch.input_ids = torch.empty(n, dtype=torch.int32, device=device)
             batch.positions = torch.arange(n, dtype=torch.int32, device=device)
+            if self.engine.config.model_config.model_is_mrope:
+                batch.mrope_positions = torch.zeros(3, n, dtype=torch.int32, device=device)
             offsets = batch.positions.clone()
             batch.out_loc = torch.empty_like(batch.positions)
             batch.linear_table_idx = torch.ones_like(batch.positions)
@@ -304,6 +315,8 @@ class QwenMTPRunner:
             batch.input_ids.copy_(ids)
             torch.add(offsets, start, out=batch.positions)
             batch.out_loc.copy_(self.engine.page_table[self.table_idx, start:start + n])
+        if batch.mrope_positions is not None:
+            batch.mrope_positions.copy_((batch.positions + self.mrope_delta).expand(3, -1))
         batch.gdn_verify_state = state
         batch.rowwise_linear = self.mtp_enabled
         batch.speculative_reference_math = getattr(self.engine.config, "speculative_reference_math", False)
@@ -324,6 +337,7 @@ class QwenMTPRunner:
 
     def _req(self, cached, end):
         req = Req(torch.zeros(end, dtype=torch.int32), self.table_idx, cached, 1, 0, SamplingParams(), None)
+        req.mrope_delta = self.mrope_delta
         req.linear_slot_idx = 1
         return req
 
@@ -584,6 +598,16 @@ class QwenMTPRunner:
         self.graph_replays["accept"] = self.graph_replays.get("accept", 0) + 1
         return output
 
+    def _prepare_draft_prefill(self, batch):
+        draft = copy(batch)
+        if any(r.mm_items for r in batch.reqs):
+            # Draft row p uses token p+1, which can be an image row in the next chunk.
+            # The Target owns the cache claims and consumes each row once.
+            prepare_mm_batch(draft, self.engine.encoder_cache, self.engine.device, token_shift=1)
+            if draft.mm_gather_plan:
+                self.engine._run_mm_encoder(draft, consume=False)
+        return draft
+
     def _prefill(self, ids, chunk_size):
         chunk_size = ids.numel() if chunk_size is None else chunk_size
         anchor = None
@@ -591,6 +615,12 @@ class QwenMTPRunner:
             end = min(start + chunk_size, ids.numel())
             self._reserve((end + self.engine.config.page_size - 1) // self.engine.config.page_size * self.engine.config.page_size)
             batch = self._batch(ids[start:end], start, prefill=True)
+            if self.mtp_enabled:
+                draft_batch = self._prepare_draft_prefill(batch)
+            if self._mm_input is not None:
+                prepare_mm_batch(batch, self.engine.encoder_cache, self.engine.device)
+                if batch.mm_gather_plan and not self.reference_ar:
+                    self.engine._run_mm_encoder(batch)
             final = end == ids.numel()
             skip_head = self.mtp_enabled and not final
             with self.engine.model.forward_host_ctx(batch, False):
@@ -599,7 +629,7 @@ class QwenMTPRunner:
             if self.mtp_enabled:
                 tail = ids[end:end + 1].to(anchor) if end < ids.numel() else anchor
                 shifted = torch.cat((ids[start + 1:end].to(anchor), tail))
-                draft_batch = self._batch(shifted, start, prefill=True)
+                draft_batch.input_ids = shifted
                 draft_tokens, draft_hidden = (self._draft(draft_batch, hidden, need_logits=False) if skip_head
                                               else self._draft(draft_batch, hidden))
                 if final and hasattr(self, "seed_hidden"):
@@ -643,13 +673,19 @@ class QwenMTPRunner:
                 self.graph_replays, self.graph_fallbacks = {}, {}
 
     @torch.inference_mode()
-    def generate(self, input_ids, *, max_tokens, eos_ids=(), cancel=None, prompt_chunk_size=None):
+    def generate(self, input_ids, *, max_tokens, eos_ids=(), cancel=None, prompt_chunk_size=None, images=None):
         if self.online:
             raise ValueError("the scheduler owns this runner; use LLM.generate or the HTTP API")
         ids = torch.as_tensor(input_ids, dtype=torch.int32, device="cpu")
         if (ids.ndim != 1 or ids.numel() == 0 or type(max_tokens) is not int or max_tokens < 1
                 or (prompt_chunk_size is not None and (type(prompt_chunk_size) is not int or prompt_chunk_size < 1))):
             raise ValueError("nonempty 1D prompt, positive max_tokens and chunk size required")
+        mm_input = None
+        if images:
+            if self.engine.mm_processor is None:
+                raise ValueError("image input is not supported for this model")
+            mm_input = self.engine.mm_processor.apply(ids, images)
+            ids = mm_input.input_ids
         if ids.numel() + max_tokens > self.engine.max_seq_len:
             raise ValueError("prompt plus output cap exceeds context capacity")
         baseline = getattr(self, "baseline", False)
@@ -684,6 +720,11 @@ class QwenMTPRunner:
                 if cancelled():
                     result = GenerationResult([], 0.0, 0.0)
                     return result
+                self._mm_input = mm_input
+                if mm_input is not None:
+                    self.mrope_delta = mm_input.mrope_delta
+                    for item in mm_input.mm_items:
+                        self.engine.encoder_cache.register(item.hash, 0, mm_rows_after(item, 0))
                 anchor = self._prefill(ids, prompt_chunk_size)
                 three_level = getattr(self, "three_level", None)
                 metrics_owner = (three_level.experts if three_level is not None
@@ -783,6 +824,10 @@ class QwenMTPRunner:
                     self._reset_request_mapping()
                     self.engine.stream.synchronize()
                 self.frontier = None
+                if mm_input is not None:
+                    self.engine.encoder_cache.release(0, [item.hash for item in mm_input.mm_items])
+                self._mm_input = None
+                self.mrope_delta = 0
                 self.next_draft = None
                 self.last_draft_hidden = None
                 self.model_state.current = None

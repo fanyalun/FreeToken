@@ -8,6 +8,7 @@ import torch
 
 from freetoken.attention.linear import build_fla_metadata, gdn_slot
 from freetoken.core import Batch
+from freetoken.scheduler.mm import decode_mrope_positions
 from .speculative_tree import TreeProposal, tree_attention_metadata, tree_paths
 
 
@@ -206,6 +207,9 @@ class PreverifyTreeRuntime:
         batch.input_ids = torch.cat([event[5].reshape(1) for event in events]).to(torch.int32)
         batch.attn_metadata = tree_attention_metadata(prefixes, locations, paths, depths)
         batch.positions, batch.out_loc = batch.attn_metadata.q_positions, torch.cat(outputs)
+        if engine.config.model_config.model_is_mrope:
+            deltas = torch.tensor([r.mrope_delta for r in views], dtype=torch.int32, device=device)
+            batch.mrope_positions = decode_mrope_positions(batch.positions, deltas)
         with engine.ctx.forward_batch(batch), engine.model.forward_host_ctx(batch, False):
             value = engine.mtp.forward(batch.input_ids, torch.cat([event[6] for event in events]))
             logits_hidden, hidden = value if isinstance(value, tuple) else (value, value)
@@ -279,6 +283,9 @@ class PreverifyTreeRuntime:
             batch.attn_metadata = tree_attention_metadata(prefixes, locations,
                                                          [t.paths for t in trees], [t.depths for t in trees])
             batch.positions, batch.out_loc = batch.attn_metadata.q_positions, torch.cat(locations)
+            if engine.config.model_config.model_is_mrope:
+                deltas = torch.tensor([r.mrope_delta for r in views], dtype=torch.int32, device=device)
+                batch.mrope_positions = decode_mrope_positions(batch.positions, deltas)
             batch.fla_metadata = build_fla_metadata(batch, device, pool) if pool is not None else None
             state = _BatchedTreeState(pool, views, trees) if pool is not None else None
             batch.gdn_verify_state = state

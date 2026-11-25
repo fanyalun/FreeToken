@@ -182,6 +182,8 @@ class MTPTreeRuntime:
         table = runner.engine.page_table[runner.table_idx]
         batch.attn_metadata = tree_attention_metadata([table[:start]], [table[start:]], [paths], [depths])
         batch.positions = batch.attn_metadata.q_positions
+        if batch.mrope_positions is not None:
+            batch.mrope_positions = (batch.positions + runner.mrope_delta).expand(3, -1).contiguous()
         batch.out_loc = table[start + slots]
         batch.gdn_verify_state = state
         return batch

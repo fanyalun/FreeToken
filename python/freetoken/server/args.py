@@ -961,6 +961,31 @@ def parse_args(
                         help="Override online three-level chain graph widths; default only the maximum width of each stage. preverify_margin trees capture only their maximum node budget.")
     parser.add_argument("--speculative-max-loops", type=int, default=ServerArgs.speculative_max_loops,
                         help="Maximum inner loops before Full Verify; mixed prefill/decode verifies immediately.")
+    parser.add_argument("--speculative-preverify-policy", choices=["fixed_topk", "modes", "cache_prior", "moe_spec"],
+                        default=ServerArgs.speculative_preverify_policy,
+                        help="Expert routing policy for three-level Pre-Verify.")
+    parser.add_argument("--speculative-preverify-top-h", type=int, choices=range(9),
+                        default=ServerArgs.speculative_preverify_top_h,
+                        help="Fixed Pre-Verify routes retained per token, plus ready cache hits.")
+    parser.add_argument("--speculative-preverify-replacement", choices=["zero", "identity"],
+                        default=ServerArgs.speculative_preverify_replacement,
+                        help="Contribution substituted for skipped Pre-Verify routes.")
+    parser.add_argument("--speculative-modes-calibration", default=ServerArgs.speculative_modes_calibration,
+                        help="Validated MoDES calibration JSON for the serving checkpoint.")
+    parser.add_argument("--speculative-cache-prior-strength", type=float,
+                        default=ServerArgs.speculative_cache_prior_strength,
+                        help="Cache-Prior reranking strength between 0 and 1.")
+    parser.add_argument("--speculative-cache-prior-protected", type=int,
+                        default=ServerArgs.speculative_cache_prior_protected,
+                        help="Number of top native experts protected during Cache-Prior reranking.")
+    parser.add_argument("--speculative-cache-prior-calibration",
+                        default=ServerArgs.speculative_cache_prior_calibration,
+                        help="Checkpoint-bound Cache-Prior layer logit range calibration JSON.")
+    parser.add_argument("--speculative-moe-spec-budget", type=int, default=ServerArgs.speculative_moe_spec_budget,
+                        help="MoE-Spec unique-expert budget per layer and Pre-Verify call.")
+    parser.add_argument("--speculative-moe-spec-keep-hits", action="store_true",
+                        default=ServerArgs.speculative_moe_spec_keep_hits,
+                        help="Add ready cache experts to the MoE-Spec budgeted shortlist.")
     parser.add_argument("--speculative-preverify-token-map", action="store_true",
                         default=ServerArgs.speculative_preverify_token_map,
                         help="Let Pre-Verify share the Draft token map in three-level mode; Full Verify uses the full vocabulary.")

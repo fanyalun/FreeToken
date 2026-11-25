@@ -12,6 +12,7 @@ from freetoken.attention.linear import FLAMetadata, build_fla_metadata, gdn_slot
 from freetoken.attention.triton import TritonMetadata
 from freetoken.core import Batch
 from freetoken.kvcache.linear_state_pool import LinearStatePool, LinearVerifyScratch
+from freetoken.scheduler.mm import decode_mrope_positions, make_mrope_positions
 from .speculative import SpeculativeFrontier
 from .speculative_window import SpeculativeWindow
 
@@ -19,13 +20,13 @@ from .speculative_window import SpeculativeWindow
 @triton.jit
 def _stage_rows(request_meta, ids, inputs, positions, locations, lengths, slots, table, indptr,
                 dummy, STRIDE: tl.constexpr, WIDTH: tl.constexpr, N: tl.constexpr,
-                BLOCK: tl.constexpr, REQ_BLOCK: tl.constexpr, row_mask=None):
+                BLOCK: tl.constexpr, REQ_BLOCK: tl.constexpr, row_mask=None, mrope=None):
     row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     valid = row < N
     req, offset = row // WIDTH, row % WIDTH
-    index = tl.load(request_meta + req * 4, valid, 0)
-    start = tl.load(request_meta + req * 4 + 2, valid, 0)
-    count = tl.load(request_meta + req * 4 + 3, valid, 0)
+    index = tl.load(request_meta + req * 5, valid, 0)
+    start = tl.load(request_meta + req * 5 + 2, valid, 0)
+    count = tl.load(request_meta + req * 5 + 3, valid, 0)
     active = valid & (offset < count)
     if row_mask is not None:
         tl.store(row_mask + row, active, valid)
@@ -33,12 +34,17 @@ def _stage_rows(request_meta, ids, inputs, positions, locations, lengths, slots,
     loc = tl.load(table + index * STRIDE + position, active, dummy)
     tl.store(inputs + row, tl.load(ids + row, valid, 0), valid)
     tl.store(positions + row, tl.where(active, position, 0), valid)
+    if mrope is not None:
+        delta = tl.load(request_meta + req * 5 + 4, active, 0)
+        rope_position = tl.where(active, position + delta, 0)
+        for axis in tl.static_range(3):
+            tl.store(mrope + axis * N + row, rope_position, valid)
     tl.store(locations + row, loc, valid)
     length = tl.where(active, position + 1, 1)
     tl.store(lengths + row, length, valid)
     requests = tl.arange(0, REQ_BLOCK)
-    starts = tl.load(request_meta + requests * 4 + 2, requests < N // WIDTH, 0)
-    counts = tl.load(request_meta + requests * 4 + 3, requests < N // WIDTH, 0)
+    starts = tl.load(request_meta + requests * 5 + 2, requests < N // WIDTH, 0)
+    counts = tl.load(request_meta + requests * 5 + 3, requests < N // WIDTH, 0)
     # Valid rows have lengths start+1, start+2, ...; each padding row has length 1.
     totals = tl.where(requests < N // WIDTH, WIDTH + counts * starts + counts * (counts - 1) // 2, 0)
     prefixes = tl.cumsum(totals) - totals
@@ -49,7 +55,7 @@ def _stage_rows(request_meta, ids, inputs, positions, locations, lengths, slots,
     tl.store(indptr + row + 1, begin + length, row == N - 1)
     if tl.program_id(0) == 0:
         i = tl.arange(0, BLOCK)
-        tl.store(slots + i, tl.load(request_meta + i * 4 + 1, i < N // WIDTH, 0), i < N // WIDTH)
+        tl.store(slots + i, tl.load(request_meta + i * 5 + 1, i < N // WIDTH, 0), i < N // WIDTH)
 
 
 @triton.jit
@@ -57,8 +63,8 @@ def _gather_rows(request_meta, table, indptr, indices, dummy, STRIDE: tl.constex
                  WIDTH: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(0)
     req, offset = row // WIDTH, row % WIDTH
-    index = tl.load(request_meta + req * 4)
-    count = tl.load(request_meta + req * 4 + 3)
+    index = tl.load(request_meta + req * 5)
+    count = tl.load(request_meta + req * 5 + 3)
     begin, end = tl.load(indptr + row), tl.load(indptr + row + 1)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     valid = col < end - begin
@@ -71,7 +77,7 @@ def _stage_draft_step(request_meta, seed, hidden, draft_meta, ids, staged_hidden
                       dummy_table, dummy_slot, HIDDEN: tl.constexpr, HIDDEN_STRIDE: tl.constexpr,
                       DEPTH: tl.constexpr, STEP: tl.constexpr, BLOCK: tl.constexpr):
     req, tile = tl.program_id(0), tl.program_id(1)
-    width = tl.load(request_meta + req * 4 + 3)
+    width = tl.load(request_meta + req * 5 + 3)
     candidate = STEP < width - 1
     token = tl.load(seed + req, candidate, 0)
     if tile == 0:
@@ -79,13 +85,15 @@ def _stage_draft_step(request_meta, seed, hidden, draft_meta, ids, staged_hidden
     if STEP < DEPTH - 1:
         active = STEP < width - 2
         if tile == 0:
-            index = tl.load(request_meta + req * 4)
-            slot = tl.load(request_meta + req * 4 + 1)
-            start = tl.load(request_meta + req * 4 + 2)
-            tl.store(draft_meta + req * 4, tl.where(active, index, dummy_table))
-            tl.store(draft_meta + req * 4 + 1, tl.where(active, slot, dummy_slot))
-            tl.store(draft_meta + req * 4 + 2, tl.where(active, start + STEP, 0))
-            tl.store(draft_meta + req * 4 + 3, active.to(tl.int32))
+            index = tl.load(request_meta + req * 5)
+            slot = tl.load(request_meta + req * 5 + 1)
+            start = tl.load(request_meta + req * 5 + 2)
+            delta = tl.load(request_meta + req * 5 + 4)
+            tl.store(draft_meta + req * 5, tl.where(active, index, dummy_table))
+            tl.store(draft_meta + req * 5 + 1, tl.where(active, slot, dummy_slot))
+            tl.store(draft_meta + req * 5 + 2, tl.where(active, start + STEP, 0))
+            tl.store(draft_meta + req * 5 + 3, active.to(tl.int32))
+            tl.store(draft_meta + req * 5 + 4, tl.where(active, delta, 0))
             tl.store(ids + req, tl.where(active, token, 0))
         col = tile * BLOCK + tl.arange(0, BLOCK)
         value = tl.load(hidden + req * HIDDEN_STRIDE + col, active & (col < HIDDEN), 0)
@@ -130,6 +138,12 @@ class _DraftChain:
     hidden: torch.Tensor
     candidates: torch.Tensor
     graph: object = None
+
+
+def _request_params(reqs, starts, counts):
+    return torch.tensor([[r.table_idx, gdn_slot(r), start, count, r.mrope_delta]
+                         for r, start, count in zip(reqs, starts, counts)],
+                        dtype=torch.int32, pin_memory=True)
 
 
 class QwenBatchedOnlineRuntime:
@@ -213,6 +227,8 @@ class QwenBatchedOnlineRuntime:
         batch.input_ids = torch.zeros(total, dtype=torch.int32, device=device)
         batch.speculative_row_mask = torch.zeros(total, dtype=torch.bool, device=device)
         batch.positions = torch.zeros(total, dtype=torch.int32, device=device)
+        if engine.config.model_config.model_is_mrope:
+            batch.mrope_positions = torch.zeros(3, total, dtype=torch.int32, device=device)
         batch.out_loc = torch.full_like(batch.positions, engine.num_pages)
         slots = torch.full((bs,), gdn_slot(engine.dummy_req), dtype=torch.int32, device=device)
         batch.fla_metadata = FLAMetadata(torch.arange(bs + 1, dtype=torch.int32, device=device) * width,
@@ -222,7 +238,7 @@ class QwenBatchedOnlineRuntime:
             torch.empty(total * self.capacity, dtype=torch.int32, device=device),
             cu[:-1], batch.positions, True, batch.positions, 1)
         batch.speculative_reference_math = engine.config.speculative_reference_math
-        params = torch.tensor([[engine.dummy_req.table_idx, gdn_slot(engine.dummy_req), 0, 0]] * bs,
+        params = torch.tensor([[engine.dummy_req.table_idx, gdn_slot(engine.dummy_req), 0, 0, 0]] * bs,
                               dtype=torch.int32, device=device)
         entry = _Forward(batch, params, torch.zeros_like(batch.input_ids), torch.ones_like(batch.input_ids),
                          hidden=torch.zeros((total, engine.config.model_config.hidden_size),
@@ -239,7 +255,7 @@ class QwenBatchedOnlineRuntime:
         _stage_rows[(triton.cdiv(total, block),)](entry.params, entry.ids, batch.input_ids,
             batch.positions, batch.out_loc, entry.lengths, batch.fla_metadata.cache_indices,
             engine.page_table, batch.attn_metadata.indptr, engine.num_pages, stride, width,
-            total, block, triton.next_power_of_2(batch.size), batch.speculative_row_mask)
+            total, block, triton.next_power_of_2(batch.size), batch.speculative_row_mask, batch.mrope_positions)
         _gather_rows[(total, triton.cdiv(self.capacity, 256))](entry.params, engine.page_table,
             batch.attn_metadata.indptr, batch.attn_metadata.indices, engine.num_pages,
             stride, width, 256)
@@ -251,7 +267,7 @@ class QwenBatchedOnlineRuntime:
         if bs not in self.draft_chains:
             dummy = engine.dummy_req
             chain = _DraftChain(
-                torch.tensor([[dummy.table_idx, gdn_slot(dummy), 0, 0]] * bs,
+                torch.tensor([[dummy.table_idx, gdn_slot(dummy), 0, 0, 0]] * bs,
                              dtype=torch.int32, device=engine.device),
                 torch.zeros_like(entry.ids), torch.zeros_like(entry.hidden),
                 torch.zeros((bs, depth), dtype=torch.int32, device=engine.device))
@@ -281,9 +297,7 @@ class QwenBatchedOnlineRuntime:
             self.draft_chains[bs] = chain
             self.runner.graph_captures["draft"] = self.runner.graph_captures.get("draft", 0) + 1
         chain = self.draft_chains[bs]
-        host = torch.tensor([[r.table_idx, gdn_slot(r), start, width]
-                             for r, start, width in zip(reqs, starts, widths)],
-                            dtype=torch.int32, pin_memory=True)
+        host = _request_params(reqs, starts, widths)
         chain.params.copy_(host, non_blocking=True)
         chain.seed.copy_(seeds.reshape(bs))
         chain.hidden.copy_(hidden.reshape_as(chain.hidden))
@@ -311,9 +325,7 @@ class QwenBatchedOnlineRuntime:
             from freetoken.spec.mtp.tree import _BatchedTreeState
             from .speculative_tree import tree_attention_metadata
 
-            host = torch.tensor([[r.table_idx, gdn_slot(r), start, count]
-                                 for r, start, count in zip(reqs, starts, lengths)],
-                                dtype=torch.int32, pin_memory=True)
+            host = _request_params(reqs, starts, lengths)
             entry.params.copy_(host, non_blocking=True)
             entry.ids.copy_(tokens.reshape(-1))
             self._stage(entry, width)
@@ -326,6 +338,8 @@ class QwenBatchedOnlineRuntime:
             batch.attn_metadata = tree_attention_metadata(prefixes, list(locations),
                 [t.paths for t in trees], [t.depths for t in trees])
             batch.positions = batch.attn_metadata.q_positions
+            if batch.mrope_positions is not None:
+                batch.mrope_positions = decode_mrope_positions(batch.positions, entry.params[:, 4])
             state = _BatchedTreeState(pool, batch.reqs, trees) if pool is not None else None
             batch.gdn_verify_state = state
             with self.engine.ctx.override(linear_state_pool=pool), self.engine.model.forward_host_ctx(batch, False):
@@ -349,7 +363,7 @@ class QwenBatchedOnlineRuntime:
         if self.runner.use_graph and entry.graph is None:
             # Captures only touch the padding slot/page, never a live request's state.
             dummy = self.engine.dummy_req
-            entry.params.copy_(torch.tensor([[dummy.table_idx, gdn_slot(dummy), 0, 0]] * len(reqs),
+            entry.params.copy_(torch.tensor([[dummy.table_idx, gdn_slot(dummy), 0, 0, 0]] * len(reqs),
                                            dtype=torch.int32, device=self.engine.device))
             entry.ids.zero_()
             if entry.hidden is not None:
@@ -364,9 +378,7 @@ class QwenBatchedOnlineRuntime:
                 self.graph_pool = graph.pool()
                 entry.graph = graph
             self.runner.graph_captures[phase] = self.runner.graph_captures.get(phase, 0) + 1
-        host = torch.tensor([[r.table_idx, gdn_slot(r), start, count]
-                             for r, start, count in zip(reqs, starts, lengths)],
-                            dtype=torch.int32, pin_memory=True)
+        host = _request_params(reqs, starts, lengths)
         entry.params.copy_(host, non_blocking=True)
         entry.ids.zero_()
         entry.ids.view(len(reqs), width)[:, :logical_width].copy_(tokens)
@@ -432,6 +444,10 @@ class QwenBatchedOnlineRuntime:
                                for r in reqs])
         hidden = torch.cat([self.requests[r.uid].hidden for r in reqs])
         tables = [self.engine.page_table[r.table_idx] for r in reqs]
+        deltas = None
+        if self.engine.config.model_config.model_is_mrope:
+            deltas = torch.tensor([r.mrope_delta for r in reqs], dtype=torch.int32,
+                                  pin_memory=True).to(self.engine.device, non_blocking=True)
 
         def forward(ids, previous, paths, depths, slots):
             entry = self._entry("draft", reqs, topk, True)
@@ -441,6 +457,8 @@ class QwenBatchedOnlineRuntime:
                 [table[:start] for table, start in zip(tables, starts)],
                 [table[start:] for table, start in zip(tables, starts)], paths, depths)
             batch.positions = batch.attn_metadata.q_positions
+            if deltas is not None:
+                batch.mrope_positions = decode_mrope_positions(batch.positions, deltas)
             batch.out_loc = torch.cat([table[start + slots] for table, start in zip(tables, starts)])
             with self.engine.ctx.forward_batch(batch):
                 value = self.engine.mtp.forward(ids, previous)
@@ -710,10 +728,17 @@ class QwenBatchedOnlineRuntime:
         batch.input_ids = torch.cat([r.input_ids[a:b].to(device) for r, a, b in zip(reqs, starts, ends)])
         batch.positions = torch.cat([torch.arange(a, b, dtype=torch.int32, device=device)
                                      for a, b in zip(starts, ends)])
+        if scheduler._model_is_mrope:
+            batch.mrope_positions = make_mrope_positions(batch, device)
         batch.out_loc = torch.cat([self.engine.page_table[r.table_idx, a:b]
                                    for r, a, b in zip(reqs, starts, ends)])
         batch.fla_metadata = build_fla_metadata(batch, device, self.pool)
+        draft_batch = self.runner._prepare_draft_prefill(batch)
+        scheduler._gather_multimodal(batch)
+        if batch.mm_gather_plan:
+            self.engine._run_mm_encoder(batch)
         self.engine.attn_backend.prepare_metadata(batch)
+        draft_batch.attn_metadata = batch.attn_metadata
         with self.engine.ctx.override(linear_state_pool=self.pool), self.engine.model.forward_host_ctx(batch, False):
             predicted, hidden = self.runner._target(batch)
         shifted, offset, outputs = [], 0, []
@@ -734,9 +759,9 @@ class QwenBatchedOnlineRuntime:
                 last_rows.append((req, i, row))
             outputs.append((req, anchor if final else None))
             offset += end - start
-        batch.input_ids = torch.cat(shifted)
-        with self.engine.ctx.forward_batch(batch):
-            value = self.engine.mtp.forward(batch.input_ids, hidden)
+        draft_batch.input_ids = torch.cat(shifted)
+        with self.engine.ctx.forward_batch(draft_batch):
+            value = self.engine.mtp.forward(draft_batch.input_ids, hidden)
             logits_hidden, next_hidden = value if isinstance(value, tuple) else (value, value)
             seeds = self.engine.mtp.map_tokens(self.engine.mtp.greedy(logits_hidden)).to(torch.int32)
         for req, i, row in last_rows:

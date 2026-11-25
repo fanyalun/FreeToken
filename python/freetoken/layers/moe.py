@@ -229,13 +229,17 @@ class OffloadMoELayer(MoELayer):
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor | None = None,
     ):
+        speculative = getattr(self.offload_cache, "speculative_controller", None)
+        shortlist = (speculative.moe_spec_shortlist(self.layer_id, router_logits)
+                     if getattr(speculative, "moe_spec_active", False) else None)
         topk_weights, topk_ids = fused_topk(
             hidden_states=hidden_states,
             gating_output=router_logits,
             topk=self.top_k,
             renormalize=self.renormalize,
+            expert_mask=shortlist,
         )
-        return self._decode_routed(hidden_states, topk_weights, topk_ids)
+        return self._decode_routed(hidden_states, topk_weights, topk_ids, router_logits=router_logits)
 
     def prefill_forward(
         self,
@@ -263,6 +267,8 @@ class OffloadMoELayer(MoELayer):
         hidden_states: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
+        *,
+        router_logits: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """On-demand load: ``ensure_experts`` rewrites ``topk_ids`` into cache slot
         ids in place (loading missing experts), then the GEMM reads the full slot
@@ -278,6 +284,10 @@ class OffloadMoELayer(MoELayer):
         assert cache is not None
         speculative = getattr(cache, "speculative_controller", None)
         if speculative is not None:
+            if getattr(speculative, "moe_spec_active", False) and router_logits is None:
+                raise ValueError("MoE-Spec needs the full softmax router logits")
+            if getattr(speculative, "cache_prior_active", False):
+                speculative.rerank_cache_prior(self, router_logits, topk_weights, topk_ids)
             return speculative.route(self, hidden_states, topk_weights, topk_ids)
         if cache.is_cpu_layer(self.layer_id):
             executor = cache.cpu_executor

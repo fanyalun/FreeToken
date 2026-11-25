@@ -125,14 +125,15 @@ class TreeDraftGraphs:
             if pool is None:
                 pool = graph.pool()
             self.graphs[bs] = graph
-            self.entries[bs] = attention, anchors, hidden, outputs
+            # Replays write to the batch's preallocated mRoPE buffer.
+            self.entries[bs] = attention, anchors, hidden, outputs, batch
 
     def replay(self, reqs, rows, pending):
         bs = len(reqs)
         padded = next((n for n in sorted(self.graphs) if n >= bs), None)
         if padded is None:
             return None
-        attention, anchors, hidden, outputs = self.entries[padded]
+        attention, anchors, hidden, outputs, _ = self.entries[padded]
         attention.set_requests(reqs)
         anchors.zero_()
         anchors[:bs].copy_(pending)

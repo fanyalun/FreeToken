@@ -113,6 +113,11 @@ class EngineConfig:
     speculative_preverify_top_k: int | None = None
     speculative_preverify_replacement: str = "zero"
     speculative_modes_calibration: str | None = None
+    speculative_cache_prior_strength: float = 0.0
+    speculative_cache_prior_protected: int = 0
+    speculative_cache_prior_calibration: str | None = None
+    speculative_moe_spec_budget: int | None = None
+    speculative_moe_spec_keep_hits: bool = False
     speculative_reference_math: bool = False
     speculative_prefetch: bool | None = None
     speculative_prefetch_layer_experts: int | None = None
