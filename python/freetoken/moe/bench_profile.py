@@ -179,7 +179,8 @@ def prefetch_rates(row: dict | None, expert_bytes: int, *, max_rows: int, hybrid
         return None
 
 
-def prefetch_count(window_us: float, copy_us: float, launch_us: float, limit: int) -> int:
+def prefetch_count(window_us: float, copy_us: float, launch_us: float, limit: int, *, round_up: bool = False) -> int:
     if not all(math.isfinite(x) for x in (window_us, copy_us, launch_us)) or copy_us <= 0:
         return 0
-    return max(0, min(limit, math.floor((window_us - launch_us) / copy_us)))
+    rounding = math.ceil if round_up else math.floor
+    return max(0, min(limit, rounding((window_us - launch_us) / copy_us)))

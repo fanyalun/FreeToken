@@ -1,24 +1,39 @@
 from __future__ import annotations
 
 
+def uses_accepted_prefix(config):
+    return (getattr(config, "speculative_mode", None) == "three_level_gpu"
+            and getattr(config, "speculative_tree_strategy", "draft") == "draft")
+
+
 def prepare_prefetch(config):
     active = (config.speculative_prefetch and config.moe_strategy != "fused"
               and config.speculative_mode == "three_level_gpu" and not config._speculative_legacy)
-    fields = ("speculative_prefetch_layer_experts", "speculative_verify_prefetch_layer_experts",
-              "speculative_prefetch_gap_capacity")
-    if not active:
-        for name in fields:
-            if getattr(config, name) is None:
-                object.__setattr__(config, name, 0)
+    auto_verify = active and (not uses_accepted_prefix(config)
+                              or getattr(config, "speculative_prefetch_cutoff", None) is not None)
+    for name, automatic in (("speculative_prefetch_layer_experts", active),
+                            ("speculative_verify_prefetch_layer_experts", auto_verify),
+                            ("speculative_prefetch_gap_capacity", active)):
+        if not automatic and getattr(config, name) is None:
+            object.__setattr__(config, name, 0)
 
 
 def validate_prefetch(config):
+    top_k = config.speculative_prefetch_top_k
+    limit = config.model_config.num_experts_per_tok
+    if uses_accepted_prefix(config):
+        limit = min(4, limit)
+    if top_k is not None and (type(top_k) is not int or not 1 <= top_k <= limit):
+        raise ValueError(f"speculative_prefetch_top_k must be between 1 and {limit}")
     for name in ("speculative_prefetch_layer_experts", "speculative_verify_prefetch_layer_experts",
                  "speculative_prefetch_gap_capacity"):
         value = getattr(config, name)
         if value is not None and (type(value) is not int or value < 0):
             raise ValueError(f"{name} must be a nonnegative integer")
     layers = config.model_config.num_moe_layers
+    cutoff = getattr(config, "speculative_prefetch_cutoff", None)
+    if cutoff is not None and (type(cutoff) is not int or not 0 <= cutoff <= layers):
+        raise ValueError(f"speculative_prefetch_cutoff must be between 0 and {layers} MoE layers")
     for name in ("speculative_prefetch_layer_quotas", "speculative_verify_prefetch_layer_quotas"):
         values = getattr(config, name)
         if values is not None and (len(values) != layers or any(type(q) is not int or q < 0 for q in values)):
@@ -39,6 +54,9 @@ def resolve_prefetch_rates(engine, *, preverify_rows, verify_rows):
     rows = load_layer_kinds(gpu_name=gpu_name, gpu_uuid=gpu_uuid) or {}
     phases, missing = [], set()
     for phase, max_rows in (("preverify", preverify_rows), ("verify", verify_rows)):
+        if max_rows is None:
+            phases.append((None,) * len(methods))
+            continue
         values = []
         for li, method in enumerate(methods):
             fmt, opts = method.cpu_spec()
@@ -67,7 +85,7 @@ def resolve_prefetch_rates(engine, *, preverify_rows, verify_rows):
 
 
 class DraftTimings:
-    """Bounded observations of normal MTP work; event queries never wait for the GPU."""
+    """Bounded GPU stage timings collected with nonblocking event queries."""
 
     def __init__(self):
         self.events = {}
@@ -103,8 +121,9 @@ class DraftTimings:
             end.record(stream)
             self.pending[stage] = start, end, rows
 
+    def estimate(self, stage):
+        self._collect(stage)
+        return self.us_per_row.get(stage, 0.0)
+
     def window(self, reconcile_rows, draft_rows):
-        for stage in ("reconcile", "draft"):
-            self._collect(stage)
-        return (self.us_per_row.get("reconcile", 0.0) * reconcile_rows
-                + self.us_per_row.get("draft", 0.0) * draft_rows)
+        return self.estimate("reconcile") * reconcile_rows + self.estimate("draft") * draft_rows

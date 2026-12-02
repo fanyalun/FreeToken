@@ -967,6 +967,10 @@ def parse_args(
     parser.add_argument("--speculative-preverify-top-h", type=int, choices=range(9),
                         default=ServerArgs.speculative_preverify_top_h,
                         help="Fixed Pre-Verify routes retained per token, plus ready cache hits.")
+    parser.add_argument("--speculative-prefetch-top-k", type=int, default=ServerArgs.speculative_prefetch_top_k,
+                        help="Expert prefetch candidates per token. GPU Draft chains and trees default to 4 and support at most 4.")
+    parser.add_argument("--speculative-prefetch-cutoff", type=int, default=ServerArgs.speculative_prefetch_cutoff,
+                        help="MoE layers eligible for prefetch before Full Verify. Full Verify prefetches the remaining layers.")
     parser.add_argument("--speculative-preverify-replacement", choices=["zero", "identity"],
                         default=ServerArgs.speculative_preverify_replacement,
                         help="Contribution substituted for skipped Pre-Verify routes.")

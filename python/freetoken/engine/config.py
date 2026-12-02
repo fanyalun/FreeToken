@@ -120,6 +120,8 @@ class EngineConfig:
     speculative_moe_spec_keep_hits: bool = False
     speculative_reference_math: bool = False
     speculative_prefetch: bool | None = None
+    speculative_prefetch_top_k: int | None = None
+    speculative_prefetch_cutoff: int | None = None
     speculative_prefetch_layer_experts: int | None = None
     speculative_prefetch_layer_quotas: List[int] | None = None
     speculative_prefetch_demand_fence: bool = False

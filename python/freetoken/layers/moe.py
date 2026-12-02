@@ -284,10 +284,15 @@ class OffloadMoELayer(MoELayer):
         assert cache is not None
         speculative = getattr(cache, "speculative_controller", None)
         if speculative is not None:
-            if getattr(speculative, "moe_spec_active", False) and router_logits is None:
-                raise ValueError("MoE-Spec needs the full softmax router logits")
+            if getattr(speculative, "moe_spec_active", False):
+                if router_logits is None:
+                    raise ValueError("MoE-Spec needs the full softmax router logits")
+                return speculative.route(self, hidden_states, topk_weights, topk_ids, moe_spec_logits=router_logits)
             if getattr(speculative, "cache_prior_active", False):
+                native_ids = topk_ids.clone() if getattr(speculative, "protected_top_k", 0) else None
                 speculative.rerank_cache_prior(self, router_logits, topk_weights, topk_ids)
+                if native_ids is not None:
+                    return speculative.route(self, hidden_states, topk_weights, topk_ids, native_ids=native_ids)
             return speculative.route(self, hidden_states, topk_weights, topk_ids)
         if cache.is_cpu_layer(self.layer_id):
             executor = cache.cpu_executor

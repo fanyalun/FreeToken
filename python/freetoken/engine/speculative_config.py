@@ -21,6 +21,9 @@ def resolve_tree_shape(config, depth):
 
 def resolve_speculative_config(config):
     put = lambda name, value: object.__setattr__(config, name, value)
+    cutoff = getattr(config, "speculative_prefetch_cutoff", None)
+    if cutoff is not None and config.speculative_mode != "three_level_gpu":
+        raise ValueError("speculative_prefetch_cutoff requires speculative_mode=three_level_gpu")
     strategy = config.speculative_tree_strategy
     if strategy not in ("draft", "preverify_margin"):
         raise ValueError("speculative_tree_strategy must be draft or preverify_margin")
@@ -101,7 +104,7 @@ def resolve_speculative_config(config):
     h, legacy_h = config.speculative_preverify_top_h, config.speculative_preverify_top_k
     if h is not None and legacy_h is not None and h != legacy_h:
         raise ValueError("speculative_preverify_top_h conflicts with speculative_preverify_top_k")
-    h = h if h is not None else legacy_h if legacy_h is not None else 4
+    h = h if h is not None else legacy_h if legacy_h is not None else 2
     put("speculative_preverify_top_h", h)
     put("speculative_preverify_top_k", h)
     if config.tp_info.size != 1 or config.dtype != torch.bfloat16 or config.page_size != 1:
@@ -122,6 +125,8 @@ def resolve_speculative_config(config):
         put("moe_backend", None)
     if config.moe_strategy not in ("offload", "hybrid") or config.moe_cpu_layers:
         raise ValueError("three_level_gpu requires Offload or Hybrid without moe_cpu_layers")
+    if cutoff is not None and config.moe_strategy != "offload":
+        raise ValueError("speculative_prefetch_cutoff requires moe_strategy=offload")
     if not (config.moe_cache_size or config.moe_cache_rate is not None or config.moe_cache_mem is not None):
         put("moe_cache_auto", True)
     if config.attention_backend == "auto":

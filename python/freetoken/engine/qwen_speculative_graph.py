@@ -186,9 +186,11 @@ class QwenSpeculativeGraphSet:
                 self.experts.keep_hits, self.experts.renormalize, self.experts.collect_signals,
                 getattr(self.experts, "preverify_policy", None),
                 getattr(self.experts, "preverify_top_k", None),
+                getattr(self.experts, "protected_top_k", 0), getattr(self.experts, "prefetch_top_k", None),
                 getattr(self.experts, "layer_quotas", None), getattr(self.experts, "demand_fence", False),
                 getattr(c, "speculative_verify_prefetch_layer_experts", 0),
                 tuple(getattr(c, "speculative_verify_prefetch_layer_quotas", None) or ()),
+                getattr(self.experts, "prefetch_cutoff", None),
                 self.experts.verify_layer_quotas,
                 tuple(getattr(c, "speculative_hybrid_phases", ())),
                 getattr(c, "moe_hybrid_max_fetch", -1),
@@ -479,6 +481,8 @@ class QwenSpeculativeGraphSet:
         self.experts.gap_active = False
         self.experts.gap_planned = inner and self.experts.prefetch and self.experts.gap_capacity > 1
         control = self.experts.drain_control(lane.width)
+        if inner and control[4] == 3:
+            self.active_lanes.pop(True)
         return lane.tokens, lane.hidden, lane.commit, control
 
     def draft_then_verify(self, first_anchor, tail_anchor, *, start, prefix_rows, draft_count, remaining):

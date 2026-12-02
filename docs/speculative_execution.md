@@ -298,7 +298,7 @@ capture behavior.
 | Setting | Default or rule |
 | --- | --- |
 | `speculative_depth` | 3 draft tokens per inner proposal; accepted range 1 through 8. |
-| `speculative_preverify_top_h` | 4; fixed top-h keeps ready hits in addition. |
+| `speculative_preverify_top_h` | 2. Fixed top-h adds ready hits. |
 | `speculative_max_loops` | 4 Draft/Pre-Verify rounds, unless EOS, cancellation or capacity ends the window earlier. |
 | `speculative_skip_last_preverify` | `False`; the last planned round keeps Pre-Verify. `True` explicitly restores the raw Draft tail. |
 | `speculative_submit_tokens` | 0 selects the loop/depth window bound. Depth 3 and four loops allow up to 17 Full Verify rows, including the anchor (16 rows when skipping the last Pre-Verify). |
@@ -353,6 +353,17 @@ MTP and three-level execution; intermediate execution widths are not scanned.
 The CPU probe retains the upstream direct executor timing, so GPU/CPU handshake
 and result merging are not included in its bandwidth estimate.
 
+GPU Draft chains and trees use the native top-four route for prefetch and cache
+protection. The first Pre-Verify assumes the first two input rows per request
+will be retained, counting the anchor. Later rounds queue the inputs retained by
+earlier Pre-Verify rounds. Each queue serves earlier MoE layers first, then
+earlier inputs in the same layer. The Pre-Verify allocator takes empty slots
+first and then replaces experts outside the protected set. A demand conflict
+discards that round and sends the previous candidate prefix to Full Verify.
+Captured forwards finish their replay before the flush.
+Automatic prefetch runs during Draft, reconciliation and Pre-Verify. An
+explicit Full Verify quota or layer cutoff enables Full Verify lookahead.
+
 Each phase uses its exact maximum-width timing, scaled by its effective expert
 route count. Missing maximum-width measurements disable automatic prefetch for
 that phase instead of extrapolating from another width. Older probes still serve
@@ -360,14 +371,28 @@ Hybrid bandwidth splitting but need recalibration for prefetch.
 
 Each layer computes its prefetch budget on the GPU from the estimated remaining
 GPU/CPU work, demand copies already issued, and the destination expert's copy
-time. Candidate count, cache availability, pending copies and active demand still
-bound admission. Full Verify starts prefetch at the second layer.
+time. Pre-Verify rounds a positive fractional budget up within the backbone.
+The GPU Draft policy rounds down at the last layer and reserves 5% of its
+estimated overlap window. Copies start after the current layer's demand copies
+and can overlap the next layer's demand. When enabled, Full Verify rounds down
+and starts prefetch at the second layer. A Verify layer uses completed
+prefetches immediately and handles still-pending experts through normal demand.
+In-flight copies reserve their own
+slots, and the forward drains remaining copies after the final MoE layer.
 
 Gap prefetch uses two bounded, nonblocking CUDA event pairs to observe normal
 MTP Draft and reconciliation work. It starts with zero budget until an observation
-is available. Online gap copies overlap reconciliation and the next Draft, and
-join before the following target forward; prefill, cancellation and shutdown
-also drain them. These observations are not saved as calibration files.
+is available. The GPU Draft policy budgets whole copies within 95% of the
+estimated gap. Online gap copies overlap
+reconciliation and the next Draft and join before the following target forward.
+Prefill, cancellation and shutdown also drain them. Timing observations stay in
+memory.
+
+With three-level GPU offload, `--speculative-prefetch-cutoff L` restricts
+Pre-Verify and gap prefetch to the first `L` MoE layers. Full Verify starts
+prefetching at the first MoE layer for destinations `max(1, L)` layers ahead.
+It protects predicted shallow slots from prefetch eviction until their layers
+are reached. Omit the option to use the regular prefetch schedule.
 
 Explicit scalar or per-layer quotas take precedence. The corresponding fields
 are `speculative_prefetch_layer_experts`, `speculative_prefetch_layer_quotas`,
@@ -413,7 +438,7 @@ def generate(model_path, prompt_ids, eos_ids):
         gpu_memory_budget_bytes=32 * 2**30,
         speculative_mode="three_level_gpu",
         speculative_depth=3,
-        speculative_preverify_top_h=4,
+        speculative_preverify_top_h=2,
         speculative_max_loops=4,
         speculative_graph="eager",
         speculative_max_input_tokens=4096,

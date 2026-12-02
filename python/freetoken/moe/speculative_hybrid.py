@@ -3,7 +3,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from .speculative_gpu import _prediction_victim
+from .speculative_gpu import _PREVERIFY_CACHE_CONFLICT, _prediction_victim
 from .offload_kernels import _hybrid_fetch_count
 
 
@@ -15,7 +15,8 @@ def _partition(mapping, owners, usage, clock_ptr, refs, pending, ids, weights,
                ROWS, TOPK: tl.constexpr, MAX_ROUTES: tl.constexpr,
                FETCH_CAP: tl.constexpr, FETCH_FRAC: tl.constexpr, ROUND: tl.constexpr,
                E: tl.constexpr, C: tl.constexpr, R: tl.constexpr,
-               PREVERIFY: tl.constexpr, valid_rows=None, cache_conflict=None, row_mask=None):
+               PREVERIFY: tl.constexpr, valid_rows=None, cache_conflict=None, row_mask=None,
+               error=None, PROTECT: tl.constexpr = False):
     e = tl.arange(0, E)
     r = tl.arange(0, R)
     width = ROWS if valid_rows is None else tl.load(valid_rows)
@@ -46,12 +47,21 @@ def _partition(mapping, owners, usage, clock_ptr, refs, pending, ids, weights,
     clock = tl.load(clock_ptr)
     misses = tl.sum(missing.to(tl.int32), 0)
     fetch = _hybrid_fetch_count(misses, FETCH_FRAC, FETCH_CAP, clock + 1, 0, ROUND)
+    if PREVERIFY and PROTECT:
+        available &= ~protected
+        conflict = tl.minimum(fetch, misses) > tl.sum(available.to(tl.int32), 0)
+        healthy = tl.load(error) == 0
+        tl.store(cache_conflict, 1, conflict)
+        tl.store(error, _PREVERIFY_CACHE_CONFLICT, conflict & healthy)
+        healthy &= ~conflict
+        route_valid &= healthy
+        fetch = tl.where(healthy, fetch, 0)
     chosen = tl.minimum(tl.minimum(fetch, misses), tl.sum(available.to(tl.int32), 0))
     for i in range(chosen):
         expert = tl.sum(tl.where(index == i, ordered_ids, 0), 0)
         slot = _prediction_victim(available, tl.where(cached < 0, -1, prediction_counts), age, c)
         if slot != 2147483647:
-            if PREVERIFY and cache_conflict is not None:
+            if PREVERIFY and not PROTECT and cache_conflict is not None:
                 reclaimed = tl.sum(((c == slot) & protected).to(tl.int32), 0)
                 if reclaimed:
                     tl.store(cache_conflict, 1)

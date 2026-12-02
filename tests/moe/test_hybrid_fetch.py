@@ -5,6 +5,7 @@ row of each MoE layer kind into a fetch fraction.
 """
 
 import json
+import math
 import os
 
 import pytest
@@ -190,6 +191,9 @@ def test_prefetch_budget_fits_the_measured_copy_window(hybrid, widths, times, ma
             assert count == 256 or launch + (count + 1) * copy > window
     assert prefetch_count(3200.0, copy, launch, 2) == 2
     assert prefetch_count(3200.0, copy, launch, 0) == 0
+    assert prefetch_count(launch, copy, launch, 256, round_up=True) == 0
+    assert prefetch_count(launch + copy / 4, copy, launch, 256, round_up=True) == 1
+    assert prefetch_count(launch + 2.5 * copy, copy, launch, 2, round_up=True) == 2
     assert prefetch_rates({k: v for k, v in row.items() if k != "gpu_moe"}, size, max_rows=max_rows) is None
     assert prefetch_rates({**row, "pcie_gather_gbs": 0}, size, max_rows=max_rows) is None
     assert prefetch_rates(row, size, max_rows=widths[-1] + 1) is None
@@ -215,7 +219,8 @@ def test_prefetch_calibration_retains_other_maximum_widths(tmp_path, old_version
 
 @pytest.mark.parametrize("cpu,queued", [(False, 0), (True, 0), (True, 3)])
 @pytest.mark.parametrize("graph", [False, True])
-def test_prefetch_device_budget_accounts_for_the_remaining_cpu_window(cpu, queued, graph):
+@pytest.mark.parametrize("round_up", [False, True])
+def test_prefetch_device_budget_accounts_for_the_remaining_cpu_window(cpu, queued, graph, round_up):
     import torch
     from freetoken.moe.speculative_gpu import _prefetch_budget
     if not torch.cuda.is_available():
@@ -224,8 +229,9 @@ def test_prefetch_device_budget_accounts_for_the_remaining_cpu_window(cpu, queue
     ids = torch.tensor([-1, 2, -1, 2, 3, -1, 4, 5], dtype=torch.int32, device="cuda") if cpu else None
     copies = torch.tensor([queued], dtype=torch.int32, device="cuda")
     budget = torch.zeros(1, dtype=torch.int32, device="cuda")
+    tail_us = torch.zeros(1, device="cuda") if round_up else None
     launch = lambda: _prefetch_budget[(1,)](weights, ids, copies, budget,
-        8, 8, 8, 8, 10.0, 2.0, 5.0, 4.0, 20.0, 10.0, 8)
+        8, 8, 8, 8, 10.0, 2.0, 5.0, 4.0, 20.0, 10.0, 8, ROUND_UP=round_up, tail_us=tail_us)
     launch()
     if graph:
         captured = torch.cuda.CUDAGraph()
@@ -234,9 +240,15 @@ def test_prefetch_device_budget_accounts_for_the_remaining_cpu_window(cpu, queue
         captured.replay()
     gpu_time = 5 + 3 * 4
     cpu_time = max(0, 4 * 20 - queued * 10 - 2) if cpu else 0
-    count = budget.item()
-    assert count * 10 + 2 <= max(gpu_time, cpu_time)
-    assert count == 8 or (count + 1) * 10 + 2 > max(gpu_time, cpu_time)
+    rounding = math.ceil if round_up else math.floor
+    assert budget.item() == rounding((max(gpu_time, cpu_time) - 2) / 10)
+    if tail_us is not None:
+        tail_us.fill_(6.0)
+        if graph:
+            captured.replay()
+        else:
+            launch()
+        assert budget.item() == min(8, math.ceil((max(gpu_time, cpu_time) + 6 - 2) / 10))
 
 
 @pytest.mark.parametrize("rows,fraction,cap,capacity", [
@@ -325,18 +337,27 @@ def test_speculative_hybrid_bandwidth_partition_preserves_routes(rows, fraction,
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-@pytest.mark.parametrize("rows,topk,renormalize,retain_routes", [
-    (4, 3, False, False), (4, 8, True, True), (96, 8, False, True), (96, 3, True, True),
+@pytest.mark.parametrize("rows,topk,renormalize,retain_routes,request_rows,prefetch_top_k,native_prefetch", [
+    (4, 3, False, False, 4, 0, False), (4, 8, True, True, 4, 0, False),
+    (96, 8, False, True, 24, 0, False), (96, 3, True, True, 4, 0, False),
+    (4, 8, True, True, 4, 6, False), (96, 8, False, True, 24, 5, False),
+    (8, 8, False, True, 4, 5, True),
 ])
-def test_preverify_route_rank_and_prefetch_priority_match_cpu(rows, topk, renormalize, retain_routes):
+def test_preverify_route_rank_and_prefetch_priority_match_cpu(
+    rows, topk, renormalize, retain_routes, request_rows, prefetch_top_k, native_prefetch,
+):
     import triton
     from freetoken.moe.speculative_gpu import _plan
 
     device, layers, experts, layer = torch.device("cuda"), 2, 64, 1
     capacity = rows + 4
     ids = torch.arange(rows * topk).reshape(rows, topk).remainder(experts).int()
+    candidates = (ids + experts // 2).remainder(experts) if native_prefetch else ids
     weights = (torch.arange(rows * topk).reshape(rows, topk).remainder(5) + 1).float()
     active = (torch.arange(rows) < rows - 1) & (torch.arange(rows) % 3 != 1)
+    depths = torch.arange(request_rows)
+    depths[3] = 1
+    positions = (100 * torch.arange(rows // request_rows)[:, None] + depths).flatten().int()
     expected_keep = torch.zeros(rows, topk, dtype=torch.bool)
     for row in range(rows):
         order = sorted(range(topk), key=lambda col: (-float(weights[row, col]), col))
@@ -349,9 +370,11 @@ def test_preverify_route_rank_and_prefetch_priority_match_cpu(rows, topk, renorm
     expected_queue = torch.full((experts,), 2147483647, dtype=torch.int32)
     for row in range(rows):
         for col in range(topk):
-            expert = int(ids[row, col])
-            if active[row] and not kept_counts[expert] and expert not in (1, 5):
-                expected_queue[expert] = min(int(expected_queue[expert]), row * topk + col + layer * capacity * topk)
+            expert = int(candidates[row, col])
+            if active[row] and expert not in (1, 5) and col < (prefetch_top_k or topk):
+                position = int(positions[row] - positions[row // request_rows * request_rows])
+                priority = (position * layers + layer) * topk + col
+                expected_queue[expert] = min(int(expected_queue[expert]), priority)
     mapping = torch.full((layers, experts), -1, dtype=torch.int32, device=device)
     mapping[layer, 1] = 0
     mapping[layer, 5] = 1
@@ -374,9 +397,164 @@ def test_preverify_route_rank_and_prefetch_priority_match_cpu(rows, topk, renorm
         triton.next_power_of_2(capacity * topk), experts, error, False,
         torch.empty_like(history, dtype=torch.float32), torch.empty_like(ready_history),
         True, renormalize, False, capacity, torch.tensor([rows - 1], dtype=torch.int32, device=device),
-        RETAIN_TOPK=2, RETAIN_ROUTES=retain_routes, row_mask=active.cuda())
+        RETAIN_TOPK=2, RETAIN_ROUTES=retain_routes, row_mask=active.cuda(),
+        ROWS_PER_REQUEST=request_rows, row_positions=positions.cuda(), PREFETCH_TOP_K=prefetch_top_k,
+        prefetch_ids=candidates.cuda() if native_prefetch else None)
     torch.testing.assert_close(output_weights.cpu(), expected_weights, rtol=0, atol=1e-7)
     torch.testing.assert_close(demand.cpu(), kept_counts.int(), rtol=0, atol=0)
     torch.testing.assert_close(queue[layer].cpu(), expected_queue, rtol=0, atol=0)
+    torch.testing.assert_close(history[0, layer, :rows].cpu(), torch.where(active[:, None], ids, -1))
     expected_refs = torch.bincount(ids[active].flatten().long(), minlength=experts).int()
     torch.testing.assert_close(refs[layer].cpu(), expected_refs if retain_routes else torch.zeros_like(expected_refs))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("prefetch_top_k,protect_top_k,expected", [
+    (0, 0, [[0, 2]]), (1, 0, [[1, 1]]), (1, 1, [[0, 1]]),
+])
+def test_gap_prefetch_priority(prefetch_top_k, protect_top_k, expected):
+    from freetoken.moe.speculative_gpu import _gap_routes, _limit_gap_candidates
+
+    device = torch.device("cuda")
+    routes = torch.tensor([[[0, 2], [1, 2], [0, 2], [1, 2]],
+                           [[0, 2], [0, 2], [1, 2], [-1, -1]]], dtype=torch.int32, device=device)
+    mapping = torch.tensor([[0, -1, -1], [0, -1, -1]], dtype=torch.int32, device=device)
+    refs = torch.zeros_like(mapping)
+    queue = torch.full_like(mapping, torch.iinfo(torch.int32).max)
+    budget = torch.ones(1, dtype=torch.int32, device=device)
+    _gap_routes[(2,)](routes, refs, queue, 2, 8, 2, 2, 3, 8, 4,
+                     PREFETCH_TOP_K=prefetch_top_k, PROTECT_TOP_K=protect_top_k)
+    _limit_gap_candidates[(1,)](queue, mapping, budget, 6, 8)
+
+    assert refs.tolist() == ([[2, 2, 0], [2, 1, 0]] if protect_top_k else [[2, 2, 4], [2, 1, 3]])
+    chosen = (mapping.lt(0) & queue.lt(torch.iinfo(torch.int32).max)).nonzero().tolist()
+    assert chosen == expected
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("quota", [1, 2])
+@pytest.mark.parametrize("cutoff", [-1, 1])
+def test_preverify_prefetch_uses_accepted_routes_before_current_guesses(quota, cutoff):
+    from freetoken.moe.offload_cache import OffloadMoeCache
+    from freetoken.moe.speculative_gpu import _admit_optimized
+
+    device = torch.device("cuda")
+    cache = OffloadMoeCache(num_layers=2, num_experts=2, cache_size=3, device=device)
+    owners, usage = cache.pool_state(0)
+    mapping = cache.slot_for_id
+    refs = torch.zeros_like(mapping)
+    pending = torch.zeros_like(owners)
+    demand = torch.zeros(2, dtype=torch.int32, device=device)
+    inf = torch.iinfo(torch.int32).max
+    queue = torch.tensor([[inf, 0], [1, inf]], dtype=torch.int32, device=device)
+    prefix_queue = torch.tensor([[inf, inf], [inf, 3]], dtype=torch.int32, device=device)
+    inflight = torch.zeros_like(mapping, dtype=torch.bool)
+    prefetched = torch.zeros_like(inflight)
+    plan = [torch.empty_like(owners) for _ in range(3)]
+    count = torch.zeros(1, dtype=torch.int64, device=device)
+    error = torch.zeros(1, dtype=torch.int32, device=device)
+    stats = torch.zeros(32, dtype=torch.int64, device=device)
+
+    _admit_optimized[(1,)](mapping, owners, usage, cache.step, refs, pending, demand, queue,
+        *plan, count, error, stats, prefetched, 0, 2, 3, 4, True, quota, True, 4, 4,
+        PREVERIFY=True, REF_ADMISSION=False, PREFETCH_CUTOFF=cutoff,
+        prefix_queue=prefix_queue, prefix_inflight=inflight)
+    expected = [3, 1][:quota] if cutoff < 0 else [1]
+    expected_count = len(expected)
+    assert count.item() == expected_count
+    assert plan[0][:expected_count].tolist() == expected
+    assert (pending.sum().item(), inflight.sum().item(), stats[9].item(), stats[10].item()) == (
+        expected_count, expected_count, expected_count, 0)
+    assert mapping.tolist() == [[-1, -1], [-1, -1]]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("cutoff,victim_slot", [(-1, 1), (2, 2)])
+def test_distant_verify_prefetch_preserves_current_demand_and_shallow_predictions(cutoff, victim_slot):
+    from freetoken.moe.offload_cache import OffloadMoeCache
+    from freetoken.moe.speculative_gpu import _admit_optimized
+
+    device = torch.device("cuda")
+    cache = OffloadMoeCache(num_layers=3, num_experts=2, cache_size=3, device=device)
+    owners, usage = cache.pool_state(0)
+    mapping = cache.slot_for_id
+    owners.copy_(torch.tensor([0, 2, 4], device=device))
+    mapping[:, 0] = torch.arange(3, device=device)
+    refs = torch.tensor([[0, 0], [1, 0], [2, 3]], dtype=torch.int32, device=device)
+    demand = torch.tensor([1, 0], dtype=torch.int32, device=device)
+    pending = torch.zeros_like(owners)
+    queue = torch.full_like(mapping, torch.iinfo(torch.int32).max)
+    prefetched = torch.zeros_like(mapping, dtype=torch.bool)
+    plan = [torch.empty_like(owners) for _ in range(3)]
+    count = torch.zeros(1, dtype=torch.int64, device=device)
+    error = torch.zeros(1, dtype=torch.int32, device=device)
+    stats = torch.zeros(32, dtype=torch.int64, device=device)
+    ready = torch.zeros(3, dtype=torch.int32, device=device)
+
+    _admit_optimized[(1,)](mapping, owners, usage, cache.step, refs, pending, demand, queue,
+        *plan, count, error, stats, prefetched, 2, 2, 3, 6, True, 1, False, 4, 2,
+        VERIFY_PREFETCH=True, CURRENT_LAYER=0, verify_ready=ready, PREFETCH_CUTOFF=cutoff)
+    assert count.item() == 1
+    assert (plan[0][0].item(), plan[1][0].item()) == (5, victim_slot)
+    assert mapping[0, 0].item() == 0
+    assert mapping[victim_slot, 0].item() == -1
+    assert pending.tolist() == [int(slot == victim_slot) for slot in range(3)]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("completion", ["early", "late", "aborted"])
+@pytest.mark.parametrize("filter_routes", [False, True])
+def test_verify_prefetch_publishes_completed_slots_without_clobbering_demand(completion, filter_routes):
+    from freetoken.moe.offload_cache import OffloadMoeCache
+    from freetoken.moe.speculative_gpu import _admit_optimized, _publish_verify_prefetch, _ready, _signal_verify_prefetch
+
+    device = torch.device("cuda")
+    cache = OffloadMoeCache(num_layers=2, num_experts=2, cache_size=4, device=device,
+                           pool_of_layer=[0, 1], pool_sizes=[2, 2])
+    owners, usage = cache.pool_state(1)
+    mapping = cache.slot_for_id
+    pending = torch.zeros_like(cache.id_of_slot)
+    local_pending = pending[2:]
+    refs = torch.tensor([[0, 0], [3 if filter_routes else 1, 2]], dtype=torch.int32, device=device)
+    expert = int(completion != "aborted")
+    demand = torch.tensor([1 - expert, expert], dtype=torch.int32, device=device)
+    queue = torch.full_like(mapping, torch.iinfo(torch.int32).max)
+    queue[1, 1] = 0
+    prefetch = [torch.empty_like(mapping) for _ in range(3)]
+    copies = [torch.empty_like(owners) for _ in range(3)]
+    counts = torch.zeros(2, dtype=torch.int64, device=device)
+    needed = torch.zeros(1, dtype=torch.int64, device=device)
+    ready = torch.zeros_like(counts, dtype=torch.int32)
+    offsets = torch.tensor([0, 2], dtype=torch.int32, device=device)
+    error = torch.zeros(1, dtype=torch.int32, device=device)
+    stats = torch.zeros(32, dtype=torch.int64, device=device)
+    prefetched, verify_prefetched = [torch.zeros_like(mapping, dtype=torch.bool) for _ in range(2)]
+
+    _admit_optimized[(1,)](mapping, owners, usage, cache.step, refs, local_pending, demand, queue,
+        *(a[1] for a in prefetch), counts[1:], error, stats, prefetched, 1, 2, 2, 4, True, 2, False, 2, 2,
+        VERIFY_PREFETCH=True, CURRENT_LAYER=0, verify_ready=ready, DEMAND_RESERVE=1,
+        FILTER_VERIFY_ROUTES=filter_routes)
+    assert counts[1].item() == 1 and not mapping.ge(0).any().item()
+    assert prefetch[0][1, 0].item() == 3
+    reserved = prefetch[1][1, 0].item()
+    if completion == "early":
+        _signal_verify_prefetch[(1,)](ready, counts[1:], 1)
+    _publish_verify_prefetch[(1,)](mapping, cache.id_of_slot, pending, prefetched, verify_prefetched,
+        *prefetch[:2], counts, ready, offsets, 2, 2, 1)
+    _admit_optimized[(1,)](mapping, owners, usage, cache.step, refs, local_pending, demand, queue,
+        *copies, needed, error, stats, prefetched, 1, 2, 2, 4, False, 0, False, 2, 2)
+    _ready[(1,)](local_pending, copies[1], needed, 2)
+    demand_slot = mapping[1, expert].item()
+    assert needed.item() == int(completion != "early")
+    assert demand_slot == (reserved if completion == "early" else 1 - reserved)
+    assert verify_prefetched[1, 1].item() == (completion == "early")
+
+    if completion == "late":
+        _signal_verify_prefetch[(1,)](ready, counts[1:], 1)
+    _publish_verify_prefetch[(2,)](mapping, cache.id_of_slot, pending, prefetched, verify_prefetched,
+        *prefetch[:2], counts, ready, offsets, 2, 2, 0, DRAIN=True)
+    expected_owners = [-1] * 4
+    expected_owners[2 + demand_slot] = 2 + expert
+    assert cache.id_of_slot.tolist() == expected_owners
+    assert mapping[1, expert].item() == demand_slot and mapping[1, 1 - expert].item() == -1
+    assert (error.item(), pending.sum().item(), counts.sum().item()) == (0, 0, 0)

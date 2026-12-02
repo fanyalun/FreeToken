@@ -13,6 +13,7 @@ from freetoken.attention.triton import TritonMetadata
 from freetoken.core import Batch
 from freetoken.kvcache.linear_state_pool import LinearStatePool, LinearVerifyScratch
 from freetoken.scheduler.mm import decode_mrope_positions, make_mrope_positions
+from .qwen_mtp import _can_join_capture_branch
 from .speculative import SpeculativeFrontier
 from .speculative_window import SpeculativeWindow
 
@@ -152,6 +153,16 @@ class QwenBatchedOnlineRuntime:
     def __init__(self, runner):
         self.runner = runner
         self.coordinator = runner.three_level
+        experts = self.coordinator.experts
+        chain_prefetch = (
+            runner.tree is None and getattr(self.coordinator, "margin_tree", None) is None
+            and getattr(experts, "cross_layer_prefetch", False)
+            and experts.prefetch
+        )
+        self.chain_layer_prefetch = chain_prefetch and experts.layer_prefetch_enabled
+        if chain_prefetch and not getattr(experts, "protected_top_k", 0):
+            configured = getattr(runner.engine.config, "speculative_prefetch_top_k", None)
+            experts.prefetch_top_k = min(5, experts.top_k) if configured is None else configured
         self.requests: dict[int, OnlineRequestState] = {}
         self.epoch = 0
         self.engine = runner.engine
@@ -212,8 +223,10 @@ class QwenBatchedOnlineRuntime:
                 req.cached_len, req.device_len = cached, length
         return state
 
-    def _entry(self, phase, reqs, width, draft, private=False):
+    def _entry(self, phase, reqs, width, draft, private=False, prefix_routes=None):
         key = phase, len(reqs), width, private, self.engine.config.speculative_preverify_token_map
+        if prefix_routes is not None:
+            key = (*key, "prefix")
         if key in self.forwards:
             return self.forwards[key]
         engine, device = self.engine, self.engine.device
@@ -245,6 +258,10 @@ class QwenBatchedOnlineRuntime:
                                             dtype=engine.dtype, device=device) if draft else None)
         if phase == "verify" and not draft:
             entry.route_hints = torch.zeros_like(self.coordinator.experts.refs)
+        batch.preverify_prefix_routes = None if prefix_routes is None else torch.full_like(prefix_routes, -1)
+        batch.defer_preverify_prefetch = phase == "preverify" and self.chain_layer_prefetch
+        batch.preverify_tail_us = (torch.zeros(1, dtype=torch.float32, device=device)
+                                  if batch.defer_preverify_prefetch and self.coordinator.experts.auto_preverify else None)
         self.forwards[key] = entry
         return entry
 
@@ -312,15 +329,16 @@ class QwenBatchedOnlineRuntime:
         return chain.candidates
 
     def _call(self, phase, reqs, starts, tokens, lengths, *, private=False, hidden=None, trees=None,
-              route_hints=None, chain=False):
+              route_hints=None, chain=False, prefix_routes=None):
         if chain:
             return self._draft_chain(reqs, starts, tokens, lengths, hidden), None
         logical_width = tokens.shape[1]
         width = logical_width if trees is not None or phase == "draft" else self._graph_width(logical_width, private)
         self.forward_widths[phase] = width
         draft = hidden is not None
-        entry = self._entry(phase, reqs, width, draft, private)
+        entry = self._entry(phase, reqs, width, draft, private, prefix_routes)
         pool = self.private_pool if private else self.pool
+        experts, batch = self.coordinator.experts, entry.batch
         if trees is not None:
             from freetoken.spec.mtp.tree import _BatchedTreeState
             from .speculative_tree import tree_attention_metadata
@@ -342,6 +360,9 @@ class QwenBatchedOnlineRuntime:
                 batch.mrope_positions = decode_mrope_positions(batch.positions, entry.params[:, 4])
             state = _BatchedTreeState(pool, batch.reqs, trees) if pool is not None else None
             batch.gdn_verify_state = state
+            if prefix_routes is not None:
+                batch.preverify_prefix_routes = prefix_routes
+                experts.queue_preverify_prefix(prefix_routes, self.width)
             with self.engine.ctx.override(linear_state_pool=pool), self.engine.model.forward_host_ctx(batch, False):
                 predicted, result_hidden = self.runner._target(batch, preverify=phase == "preverify")
             self.forward_batches[phase] = max(self.forward_batches.get(phase, 0), len(reqs))
@@ -349,7 +370,7 @@ class QwenBatchedOnlineRuntime:
 
         def forward():
             if entry.route_hints is not None:
-                self.coordinator.experts.refs.copy_(entry.route_hints)
+                experts.refs.copy_(entry.route_hints)
             self._stage(entry, width)
             if draft:
                 with self.engine.ctx.forward_batch(entry.batch, linear_state_pool=pool):
@@ -358,7 +379,13 @@ class QwenBatchedOnlineRuntime:
                     tokens = self.engine.mtp.map_tokens(self.engine.mtp.greedy(logits_hidden)).to(torch.int32)
                     return tokens, next_hidden
             with self.engine.ctx.override(linear_state_pool=pool):
-                return self.runner._target(entry.batch, preverify=phase == "preverify")
+                if batch.preverify_prefix_routes is not None:
+                    experts.queue_preverify_prefix(batch.preverify_prefix_routes, self.width)
+                try:
+                    return self.runner._target(batch, preverify=phase == "preverify")
+                finally:
+                    if batch.defer_preverify_prefetch and _can_join_capture_branch(experts.copy_stream):
+                        experts.retire_layers(prefix=bool(experts.protected_top_k) or batch.preverify_prefix_routes is not None)
 
         if self.runner.use_graph and entry.graph is None:
             # Captures only touch the padding slot/page, never a live request's state.
@@ -384,6 +411,11 @@ class QwenBatchedOnlineRuntime:
         entry.ids.view(len(reqs), width)[:, :logical_width].copy_(tokens)
         if entry.route_hints is not None:
             entry.route_hints.copy_(route_hints)
+        if batch.preverify_prefix_routes is not None:
+            batch.preverify_prefix_routes.copy_(prefix_routes)
+        if batch.preverify_tail_us is not None:
+            head_us = self.runner.prefetch_timings.estimate(("preverify_head", batch.input_ids.numel()))
+            batch.preverify_tail_us.fill_(head_us)
         if draft:
             entry.hidden.zero_()
             entry.hidden.view(len(reqs), width, -1)[:, :logical_width].copy_(hidden)
@@ -542,18 +574,26 @@ class QwenBatchedOnlineRuntime:
             if private:
                 state.provisional.draft_valid_len = state.provisional.target_valid_len
 
-    def _target_batch(self, reqs, starts, inputs, widths, private, trees=None, route_hints=None):
+    def _target_batch(self, reqs, starts, inputs, widths, private, trees=None, route_hints=None, *,
+                      prefix_routes=None):
         self._join_gap()
         experts = self.coordinator.experts
         self.epoch += 1
         experts.begin(self.epoch)
-        experts.set_phase("preverify" if private else "verify")
-        experts.retain_routes = not private
+        phase = "preverify" if private else "verify"
+        experts.set_phase(phase)
+        experts.retain_routes = not private or bool(experts.protected_top_k)
         experts.loop_count, experts.verify_rows = 0, inputs.numel()
         try:
-            result = self._call("preverify" if private else "verify", reqs, starts,
-                                inputs, widths, private=private, trees=trees, route_hints=route_hints)
-            experts.check_error()
+            if not private and prefix_routes is not None:
+                experts.queue_gap_routes(prefix_routes, self.width, update_refs=False)
+                experts.filter_verify_routes = True
+                prefix_routes = None
+            result = self._call(phase, reqs, starts,
+                                inputs, widths, private=private, trees=trees, route_hints=route_hints,
+                                prefix_routes=prefix_routes)
+            if experts.check_error(allow_cache_conflict=private):
+                return None
             return result
         finally:
             experts.close()
@@ -574,8 +614,11 @@ class QwenBatchedOnlineRuntime:
                 self.private_pool.conv_states[:, slot].copy_(self.pool.conv_states[:, slot])
         return state
 
-    def _routing_refs(self, states):
-        ids = torch.cat([state.routes for state in states], dim=1).flatten(1)
+    def _routing_refs(self, routes):
+        protected = self.coordinator.experts.protected_top_k
+        if protected:
+            routes = routes[..., :protected]
+        ids = routes.flatten(1)
         refs = torch.zeros_like(self.coordinator.experts.refs).view(ids.shape[0], -1)
         refs.scatter_add_(1, ids.clamp_min(0).long(), (ids >= 0).to(torch.int32))
         return refs.view_as(self.coordinator.experts.refs)
@@ -594,16 +637,12 @@ class QwenBatchedOnlineRuntime:
         # Credit useful reconciliation rows so graph padding cannot inflate the IO budget.
         if not experts.update_gap_budget(self.runner.prefetch_timings.window(reconcile_rows, draft_rows)):
             return
-        # Preserve the phase's missed-route priorities after its expert lease ends.
-        queue = experts.queue.clone()
-        refs = self._routing_refs([self.requests[r.uid] for r in reqs])
+        routes = torch.cat([self.requests[r.uid].routes for r in reqs], dim=1)
         self.epoch += 1
         experts.begin(self.epoch)
         try:
             experts.retain_routes = True
-            experts.refs.copy_(refs)
-            experts.queue.copy_(queue)
-            experts.queue.masked_fill_(experts.refs == 0, 2147483647)
+            experts.queue_gap_routes(routes, self.width)
             experts.stream.wait_stream(experts.copy_stream)
             experts._plan_gap()
             experts.gap_planned = True
@@ -625,8 +664,13 @@ class QwenBatchedOnlineRuntime:
             if width > 1:
                 inputs[i, 1:width] = torch.tensor(state.window.candidates, dtype=torch.int32, device=inputs.device)
         starts = [s.window.start for s in states]
+        routes = torch.cat([s.routes for s in states], dim=1)
+        experts = self.coordinator.experts
+        filter_routes = ((experts.protected_top_k or experts.prefetch_top_k < experts.top_k)
+                         and experts.verify_prefetch_enabled)
         predicted, hidden = self._target_batch(reqs, starts, inputs, widths, False,
-                                              route_hints=self._routing_refs(states))
+                                              route_hints=self._routing_refs(routes),
+                                              prefix_routes=routes if filter_routes else None)
         output, counts, accepted, terminal = self._accept(reqs, inputs, predicted, widths,
             [remaining[r.uid] for r in reqs], eos_ids)
         self._commit(reqs, counts, False)
@@ -676,14 +720,26 @@ class QwenBatchedOnlineRuntime:
         if inner:
             starts = [self.requests[r.uid].provisional.target_valid_len for r in inner]
             paths = None
+            experts = self.coordinator.experts
+            prefix_routes = None
+            if (self.chain_layer_prefetch or experts.protected_top_k) and any(self.requests[r.uid].loop_count for r in inner):
+                routes = [self.requests[r.uid].routes for r in inner]
+                prefix_routes = routes[0] if len(routes) == 1 else torch.cat(routes, dim=1)
+            trees = None
             if self.runner.tree is None:
                 inputs = self._propose(scheduler, inner, widths)
-                predicted, hidden = self._target_batch(inner, starts, inputs, widths, True)
-                output, counts, accepted, terminal = self._accept(inner, inputs, predicted, widths, widths, eos_ids)
+                target_widths = widths
             else:
                 trees, inputs = self._propose_trees(scheduler, inner, widths)
-                predicted, hidden, state = self._target_batch(inner, starts, inputs,
-                    [inputs.shape[1]] * len(inner), True, trees)
+                target_widths = [inputs.shape[1]] * len(inner)
+            target = self._target_batch(inner, starts, inputs, target_widths, True, trees, prefix_routes=prefix_routes)
+            if target is None:
+                return self._full_verify(scheduler, reqs, remaining, eos_ids)
+            if trees is None:
+                predicted, hidden = target
+                output, counts, accepted, terminal = self._accept(inner, inputs, predicted, widths, widths, eos_ids)
+            else:
+                predicted, hidden, state = target
                 predicted, hidden, output, counts, accepted, terminal, paths = self._accept_trees(
                     inner, trees, predicted, hidden, state, starts, widths, eos_ids)
             self._commit(inner, counts, True)
@@ -692,7 +748,7 @@ class QwenBatchedOnlineRuntime:
                 state = self.requests[req.uid]
                 rows = (torch.arange(count, device=inputs.device) if paths is None else paths[i, :count])
                 state.routes[:, len(state.window.candidates):len(state.window.candidates) + count].copy_(
-                    self.coordinator.experts.history[0].index_select(1, i * self.forward_widths["preverify"] + rows))
+                    experts.hint_history[0].index_select(1, i * self.forward_widths["preverify"] + rows))
                 state.window.append(tokens, dict(drafted=widths[i] - 1, accepted=matched))
                 state.provisional.target_valid_len += count
                 stop = (state.loop_count >= budget.max_loops
@@ -703,7 +759,7 @@ class QwenBatchedOnlineRuntime:
                 else:
                     continuing.append(i)
             if continuing and not flush:
-                self._prefetch_gap(inner, len(continuing) * predicted.shape[1])
+                self._prefetch_gap(inner, sum(counts[i] for i in continuing))
                 try:
                     self._reconcile([inner[i] for i in continuing], [starts[i] for i in continuing],
                         predicted[continuing], hidden[continuing], [counts[i] for i in continuing], True)

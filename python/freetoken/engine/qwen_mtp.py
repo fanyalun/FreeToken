@@ -376,6 +376,8 @@ class QwenMTPRunner:
             return output.next_tokens_gpu, output.next_tokens_gpu.new_empty(batch.size, 0)
         with self.engine.ctx.forward_batch(batch):
             hidden = self.engine.model.model.forward(batch.input_ids)
+            head_sample = (self.prefetch_timings.begin(("preverify_head", hidden.shape[0]), 1, self.engine.stream)
+                           if getattr(batch, "preverify_tail_us", None) is not None else None)
             head = self.engine.model.lm_head
             token_ids = None
             if preverify and self.engine.config.speculative_preverify_token_map:
@@ -396,6 +398,7 @@ class QwenMTPRunner:
                       .to(torch.int32) if need_logits else None)
             if tokens is not None and token_ids is not None:
                 tokens = token_ids[tokens.long()].to(tokens.dtype)
+            self.prefetch_timings.end(head_sample)
         return tokens, hidden
 
     def _draft(self, batch, hidden, count=None, *, need_logits=True, last_only=False):
