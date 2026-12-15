@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Iterator
 
@@ -168,9 +169,11 @@ class OffloadMoeCache:
     # Per-layer kernel layouts for experts of several formats (replaces ``layout``). The banks are the union of their roles;
     # a layer whose kernel reads no such role carries a zero-byte [num_experts, 0] uint8 placeholder (see placeholder_bank).
     layer_layouts: list[dict] | None = None
-    # Each layer belongs to one pool: a contiguous slot range with its own LRU scope; pool p owns slots [sum(pool_sizes[:p]), +pool_sizes[p]). Slot ids in slot_for_id are local to the pool. None = one pool for all layers.
+    # Each LRU pool is contiguous after the shared buffer. slot_for_id stores pool-local IDs.
     pool_of_layer: list[int] | None = None
     pool_sizes: list[int] | None = None
+    # Prefix of each bank reserved for transient weights. Only private slots have owners.
+    buffer_slots: int = 0
 
     def __post_init__(self) -> None:
         policy_ids = {"lru": 0}
@@ -185,12 +188,14 @@ class OffloadMoeCache:
             assert self.quant_format in _BANK_SCHEMAS, f"unknown quant_format {self.quant_format!r}"
         if self.pool_sizes is None:
             self.pool_of_layer = [0] * self.num_layers
-            self.pool_sizes = [self.cache_size]
+            self.pool_sizes = [self.cache_size - self.buffer_slots]
         self.pool_of_layer = list(self.pool_of_layer)
         self.pool_sizes = list(self.pool_sizes)
         assert len(self.pool_of_layer) == self.num_layers, (len(self.pool_of_layer), self.num_layers)
         assert sorted(set(self.pool_of_layer)) == list(range(len(self.pool_sizes))), self.pool_of_layer
-        assert sum(self.pool_sizes) == self.cache_size and min(self.pool_sizes) > 0, (self.pool_sizes, self.cache_size)
+        if self.buffer_slots and (self.buffer_slots != self.num_experts * (2 if self.prefill_overlap else 1)
+                                  or len(self.pool_sizes) != self.num_layers or self.decode_target != "gpu"):
+            raise ValueError("buffered GPU offload needs one private pool per layer and a full shared stage per prefill buffer")
         # Attached by the engine for decode_target == "cpu" (CpuMoeExecutor); None
         # for the GPU decode path.
         self.cpu_executor = None
@@ -321,6 +326,7 @@ class OffloadMoeCache:
         # _pending_whole_layer records WHICH staged it: the pageable branch is only sound after materialize_layer
         self._pending_src_layer: int | None = None
         self._pending_whole_layer = False
+        self._pending_buffered = False
         self._pending_fetch_cap: int | None = None  # the last hybrid ensure's cap on its fetch count
         # The two prefill staging buffers are the first 2 * _stage_bytes[k] bytes of every bank, on top of the first pools.
         # _stage_views[g][b] are buffer b's per-bank [num_experts, ...] views for layout g; _inval[b] are the global slots it overwrites.
@@ -370,11 +376,13 @@ class OffloadMoeCache:
         return slots + max(pads[k] for pads in self._pad_bytes)
 
     def _stage_fits(self, buffers: int) -> bool:
+        if self.buffer_slots and buffers * self.num_experts > self.buffer_slots:
+            return False
         return all(c.numel() * c.element_size() >= buffers * s for (_, c), s in zip(self.banks, self._stage_bytes))
 
     def _slice_pools(self) -> None:
         E = self.num_experts
-        bases = [0]
+        bases = [self.buffer_slots]
         for size in self.pool_sizes[:-1]:
             bases.append(bases[-1] + size)
         self.pool_bases = bases
@@ -394,12 +402,13 @@ class OffloadMoeCache:
             rows, pads, stage = [[1] * len(spans)], [[0] * len(spans)], [E]
         offsets = []
         for row, pad in zip(rows, pads):
-            offsets.append([0])
+            offsets.append([self.buffer_slots * row[0]])
             for s, r, d in zip(self.pool_sizes[:-1], row, pad):
                 offsets[-1].append(offsets[-1][-1] + s * r + d)
         self._pool_offsets = offsets
         # local slots below this index overlap the prefill staging area in some bank; a pool's zero-byte rows (a role its kernel does not read) overlap nothing
         self._pool_stable_from = [
+            0 if self.buffer_slots else
             max((min(max(-(-(2 * stage[k] - offsets[k][p]) // rows[k][p]), 0), s) for k in range(len(rows)) if rows[k][p]), default=0)
             for p, s in enumerate(self.pool_sizes)
         ]
@@ -457,6 +466,10 @@ class OffloadMoeCache:
         """Per-bank slot views of the pool that serves ``layer_id``, indexed by its local slot ids."""
         assert self.banks, "set_bank_sources must register the banks first"
         return self._pool_bank_views[self.pool_of_layer[layer_id]]
+
+    def decode_bank_views(self, layer_id: int) -> tuple[torch.Tensor, ...]:
+        """Banks addressed by the most recent ensure: pool-local for narrow routes, physical for overflow."""
+        return tuple(self.bank_caches.values()) if self._pending_buffered else self.pool_bank_views(layer_id)
 
     def set_bank_sources(
         self,
@@ -544,6 +557,8 @@ class OffloadMoeCache:
                     g = self.layer_layout[layer_id]
                     self._pad_bytes[g][k] = max(self._pad_bytes[g][k], -(-tail // 16) * 16)
         self._raw_banks = len(set(self.layouts)) > 1 or any(map(any, self._pad_bytes))
+        if self.buffer_slots and (self._raw_banks or len(unique) != 1 or unpinned):
+            raise ValueError("per-layer-buffered needs pinned experts with one bank layout and no per-pool tail padding")
         self._row_bytes = [[math.prod(shape) * dtype.itemsize for dtype, shape in layout] for layout in self.layouts]
         if self._raw_banks:
             # every pool view and staging buffer starts on a row boundary of its own layout
@@ -668,8 +683,12 @@ class OffloadMoeCache:
         """
         if cache_size < self.num_experts:
             raise ValueError(f"cache_size {cache_size} < num_experts {self.num_experts}")
-        # decode kernels see one pool's slots, so the cap applies per pool
-        largest = cache_size if pool_sizes is None else max(pool_sizes)
+        if pool_sizes is not None and (sum(pool_sizes) + self.buffer_slots != cache_size or min(pool_sizes) <= 0):
+            raise ValueError(f"private pools {pool_sizes} and shared buffer {self.buffer_slots} must fit {cache_size} slots")
+        if self.buffer_slots and pool_sizes is not None and max(pool_sizes) > self.num_experts:
+            raise ValueError(f"a private pool cannot hold more than {self.num_experts} distinct experts")
+        # Buffered GEMMs address the whole bank. Other GEMMs see one pool at a time.
+        largest = cache_size if pool_sizes is None or self.buffer_slots else max(pool_sizes)
         what = f"moe_cache_size={cache_size}" if largest == cache_size else f"a MoE slot pool of {largest} slots"
         if self.max_slots is not None and largest > self.max_slots:
             raise ValueError(
@@ -697,8 +716,8 @@ class OffloadMoeCache:
         ``Engine.moe_offload_cache`` stay valid.
         """
         assert self.bank_sources, "set_bank_sources must run before rebuild"
-        sizes = [cache_size] if pool_sizes is None else list(pool_sizes)
-        assert len(sizes) == len(self.pool_sizes) and sum(sizes) == cache_size and min(sizes) > 0, (sizes, cache_size)
+        sizes = [cache_size - self.buffer_slots] if pool_sizes is None else list(pool_sizes)
+        assert len(sizes) == len(self.pool_sizes), (sizes, cache_size)
         self.validate_rebuild(cache_size, sizes)
         # 1. Tear down prefill-overlap (its buffer views alias the old bank_caches).
         self.prefill_copy_stream = None
@@ -799,13 +818,21 @@ class OffloadMoeCache:
         ``copy_missing`` takes the whole-layer pageable branch, which presumes materialize's position == expert id; a locked_hybrid layer's decode fetches go through ``locked_fetch`` instead."""
         return layer_id in self._unpinned_layers
 
-    def alphas_for_slots(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor] | None:
+    def alphas_for_slots(self, layer_id: int, *, physical: bool | None = None) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Per-slot global scales for a decode call, or ``None`` when the format
         keeps no GPU-resident alphas (bf16 / triton-nvfp4). Slots of other layers
         yield garbage values, but only slots routed to -- and those belong to
         ``layer_id`` -- are ever read by the grouped GEMM."""
         if self.gate_up_alpha is None:
             return None
+        if physical is None:
+            physical = self._pending_buffered
+        if physical:
+            idx = self.id_of_slot.clamp(min=0).long()
+            lo = layer_id * self.num_experts
+            # Decode only routes overflow to stage A. Stage B has no expert IDs of its own.
+            idx[:self.num_experts] = torch.arange(lo, lo + self.num_experts, device=self.device)
+            return self.gate_up_alpha[idx], self.down_alpha[idx]
         id_of_slot, _ = self.pool_state(layer_id)
         idx = layer_id * self.num_experts + (
             id_of_slot.clamp(min=0).long() % self.num_experts
@@ -848,6 +875,9 @@ class OffloadMoeCache:
 
     def _invalidate_prefill_buffer(self, buffer_id: int, layer_id: int) -> None:
         """Take buffer ``buffer_id``'s slots for staging ``layer_id``."""
+        if self.buffer_slots:
+            # Dedicated, unpadded stages have no owners. All private weights lie outside them.
+            return
         slots = self._inval[buffer_id]
         old_ids = self.id_of_slot[slots]
         self.slot_for_id.view(-1)[old_ids[old_ids >= 0].long()] = -1
@@ -859,6 +889,47 @@ class OffloadMoeCache:
         # the pad may hold rows of a wider layout or of a pool
         for tail in self._stage_tails[self.layer_layout[layer_id]][buffer_id]:
             tail.zero_()
+
+    def prompt_frequencies(self, ids: torch.Tensor) -> torch.Tensor:
+        flat = ids.flatten().long()
+        hits = torch.zeros(self.num_experts, dtype=torch.int32, device=self.device)
+        hits.scatter_add_(0, flat, torch.ones_like(flat, dtype=hits.dtype))
+        return hits
+
+    def seed_empty_pool(self, layer_id: int, hits: torch.Tensor, views: tuple[torch.Tensor, ...]):
+        """Install prompt weights on the compute stream before the stage is released."""
+        owners, usage = self.pool_state(layer_id)
+        # Equal-age victims are evicted by increasing slot ID. Keep hot rows last.
+        best = hits.topk(owners.numel()).indices.flip(0)
+        valid = hits[best] > 0
+        src = torch.where(valid, best, best[-1])
+        for stage, pool in zip(views, self.pool_bank_views(layer_id)):
+            torch.index_select(stage, 0, src, out=pool)
+        owners.copy_(torch.where(valid, best + layer_id * self.num_experts, -1))
+        usage.zero_()
+        slots = torch.arange(owners.numel(), dtype=torch.int32, device=self.device)
+        self.slot_for_id[layer_id].scatter_(0, best, torch.where(valid, slots, -1))
+
+    @contextmanager
+    def stage_routed_experts(self, layer_id: int, hits: torch.Tensor):
+        """Fetch the distinct prompt experts while the caller computes its shared branch."""
+        from freetoken.kernel.fast_index_copy import fast_index_copy_multi_jit
+
+        src = hits.argsort(descending=True).int()
+        count = (hits > 0).sum().view(1)
+        buf = layer_id % 2
+        # Keep expert ID == row within the dedicated stage. No private slot is touched.
+        dst = src + buf * self.num_experts
+        main = torch.cuda.current_stream(self.device)
+        copy = self.prefill_copy_stream
+        copy.wait_stream(main)
+        try:
+            with torch.cuda.stream(copy):
+                fast_index_copy_multi_jit(self._copy_dst_ptrs, self._copy_src_ptrs[layer_id],
+                                          self._copy_feat_bytes[self.layer_layout[layer_id]], dst, src, count)
+            yield self.stage_views(layer_id, buf)
+        finally:
+            main.wait_stream(copy)
 
     def begin_prefill(self) -> None:
         if not self.prefill_overlap:
@@ -1081,6 +1152,8 @@ class OffloadMoeCache:
             self.decode_freq[layer_id].scatter_add_(0, ids, torch.ones_like(ids))
         self._pending_src_layer = layer_id
         self._pending_whole_layer = False
+        self._pending_buffered = bool(self.buffer_slots and (
+            expert_ids.numel() > self.pool_slots(layer_id) or not expert_ids.is_contiguous()))
         ensure_experts(self, layer_id, expert_ids)
 
     def ensure_experts_hybrid(
@@ -1116,6 +1189,7 @@ class OffloadMoeCache:
 
         self._pending_src_layer = layer_id
         self._pending_whole_layer = True
+        self._pending_buffered = False
         materialize_layer(self, layer_id)
 
     def reset(self) -> None:
@@ -1226,7 +1300,7 @@ class OffloadMoeCache:
         """Per-layer decode routing concentration, for cache-skew analysis.
 
         Uses the histogram from ``collect_decode_freq``. The ``oracle_hit`` is the best a
-        per-layer LRU holding ``cache_size/num_layers`` slots could achieve on the observed
+        per-layer cache with an equal share of the persistent slots could achieve on the observed
         (stationary) routing distribution -- i.e. an upper bound on hit rate that depends
         purely on how skewed routing is, independent of any LRU/LFU dynamics.
         """
@@ -1235,7 +1309,7 @@ class OffloadMoeCache:
         valid = total > 0
         if int(valid.sum()) == 0:
             return {}
-        slots_per_layer = self.cache_size / self.num_layers
+        slots_per_layer = (self.cache_size - self.buffer_slots) / self.num_layers
         C = max(1, int(round(slots_per_layer)))
         sorted_f, _ = torch.sort(freq, dim=1, descending=True)
         oracle_hit = (sorted_f[:, :C].sum(dim=1)[valid] / total[valid]).mean().item()
@@ -1283,7 +1357,7 @@ class OffloadMoeCache:
             # src_indices holds layer-local expert rows, resolved against this layer's
             # source pointers (layer_id is a static int per captured graph node).
             fast_index_copy_multi_jit(
-                self._copy_dst_ptrs if whole else self._copy_dst_ptrs_pool[self.pool_of_layer[layer_id]],
+                self._copy_dst_ptrs if whole or self._pending_buffered else self._copy_dst_ptrs_pool[self.pool_of_layer[layer_id]],
                 self._copy_src_ptrs[layer_id],
                 self._copy_feat_bytes[self.layer_layout[layer_id]],
                 self.evict_slots,
@@ -1295,7 +1369,7 @@ class OffloadMoeCache:
 
         from freetoken.kernel import fast_index_copy_jit
 
-        views = self.stage_views(layer_id, 0) if whole else self.pool_bank_views(layer_id)
+        views = self.stage_views(layer_id, 0) if whole else self.decode_bank_views(layer_id)
         for (per_layer, _), cache in zip(self.banks, views):
             if cache.numel() == 0:
                 continue

@@ -69,7 +69,7 @@ def test_online_width_buckets_reuse_graph_and_refresh_padded_metadata(widths, bs
             config=SimpleNamespace(max_running_req=bs, speculative_max_input_tokens=16,
                 speculative_max_output_tokens=4, speculative_graph_widths=widths,
                 speculative_reference_math=False, speculative_preverify_token_map=False,
-                model_config=SimpleNamespace(hidden_size=1)),
+                model_config=SimpleNamespace(hidden_size=1, model_is_mrope=False)),
             model=SimpleNamespace(forward_host_ctx=lambda *args: nullcontext()))
 
         def target(batch, *, preverify=False):
@@ -133,7 +133,7 @@ def test_online_draft_chain_matches_serial_and_isolates_padding():
             config=SimpleNamespace(max_running_req=3, speculative_max_input_tokens=24,
                 speculative_max_output_tokens=8, speculative_graph_widths=None,
                 speculative_reference_math=False, speculative_preverify_token_map=False,
-                model_config=SimpleNamespace(hidden_size=2)),
+                model_config=SimpleNamespace(hidden_size=2, model_is_mrope=False)),
             model=SimpleNamespace(forward_host_ctx=lambda *args: nullcontext()))
 
         def draft(ids, hidden):

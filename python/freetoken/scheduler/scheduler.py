@@ -67,10 +67,10 @@ ForwardData: TypeAlias = "Tuple[ForwardInput, ForwardOutput]"
 class Scheduler(SchedulerIOMixin):
     online_spec = None
 
-    def __init__(self, config: SchedulerConfig):
+    def __init__(self, config: SchedulerConfig, *, engine=None):
         from freetoken.engine import Engine
 
-        self.engine = Engine(config)
+        self.engine = Engine(config) if engine is None else engine
 
         # use another stream to overlap metadata processing with computation
         self.device = self.engine.device
@@ -453,7 +453,7 @@ class Scheduler(SchedulerIOMixin):
             # post stop-truncation. Never exceeds predicted_n - 1: the request's first
             # committed token came from prefill, outside every verify step.
             req.stats.stamp_token(now)
-            req.stats.draft_n += k
+            req.stats.draft_n += k if batch.speculative_draft_counts is None else batch.speculative_draft_counts[i]
             req.stats.draft_n_accepted += min(n, emitted)
             reply.append(msg)
             if msg.finished:
@@ -622,10 +622,10 @@ class Scheduler(SchedulerIOMixin):
                 logger.warning_rank0(
                     f"Adjust max_tokens to {max_output_len} for request {msg.uid}."
                 )
-            if self.online_spec is not None:
+            if self.online_spec is not None or (self.spec is not None and self.config.speculative_mode == "three_level_gpu"):
                 params = msg.sampling_params
-                if (input_len > self.config.speculative_max_input_tokens
-                        or params.max_tokens > self.config.speculative_max_output_tokens
+                if ((self.config.speculative_max_input_tokens is not None and input_len > self.config.speculative_max_input_tokens)
+                        or (self.config.speculative_max_output_tokens is not None and params.max_tokens > self.config.speculative_max_output_tokens)
                         or not params.is_greedy or params.presence_penalty != 0
                         or params.frequency_penalty != 0):
                     self.send_result([ErrorReplyMsg(uid=msg.uid, error=
@@ -926,7 +926,7 @@ class Scheduler(SchedulerIOMixin):
             # so they can back the new token -- this is what bounds the per-request swa
             # footprint during decode. (no-op unless the model is SWA / paged swa pool.)
             self.cache_manager.maybe_free_swa_out_of_window(
-                batch.reqs, forward_iter=self._forward_iter)
+                batch.reqs, forward_iter=self._forward_iter, verify=batch.phase == "verify")
             for req in batch.reqs:
                 req.decode_batch_idx += 1
         else:

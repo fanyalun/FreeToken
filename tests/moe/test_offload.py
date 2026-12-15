@@ -277,7 +277,8 @@ def test_prefill_overlap_prefetch_invalidates_borrowed_unified_cache_slots():
     assert torch.equal(cache.bank_caches["down"][:num_experts], down_source[0])
 
 
-def test_prefill_overlap_waits_for_previous_prefill_release_after_begin(monkeypatch):
+@pytest.mark.parametrize("dedicated", [False, True])
+def test_prefill_overlap_waits_for_previous_prefill_release_after_begin(monkeypatch, dedicated):
     from freetoken.moe.offload_cache import OffloadMoeCache
 
     num_layers = 2
@@ -285,9 +286,12 @@ def test_prefill_overlap_waits_for_previous_prefill_release_after_begin(monkeypa
     cache = OffloadMoeCache(
         num_layers=num_layers,
         num_experts=num_experts,
-        cache_size=8,
+        cache_size=10 if dedicated else 8,
         device=torch.device("cpu"),
         prefill_overlap=True,
+        buffer_slots=8 if dedicated else 0,
+        pool_sizes=[1, 1] if dedicated else None,
+        pool_of_layer=[0, 1] if dedicated else None,
     )
     gate_up_source = list(torch.zeros(num_layers * num_experts, 32, 8).split(num_experts))
     down_source = list(torch.zeros(num_layers * num_experts, 8, 16).split(num_experts))
@@ -340,7 +344,7 @@ def test_offload_moe_layer_decode_forward_uses_remapped_slot_ids(monkeypatch):
 
     monkeypatch.setattr(
         "freetoken.layers.moe.fused_topk",
-        lambda *, hidden_states, gating_output, topk, renormalize: (topk_weights, topk_ids),
+        lambda *, hidden_states, gating_output, topk, renormalize, expert_mask: (topk_weights, topk_ids),
     )
 
     def fake_ensure(layer_id, expert_ids):
@@ -843,6 +847,175 @@ def test_slot_pools_keep_each_layer_in_its_own_slots(target):
     assert [v[0].shape[0] for v in map(cache.pool_bank_views, range(L))] == [8, 8, 24]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("router_ranked", [False, True], ids=["weight-rank", "gemma-router-rank"])
+def test_speculative_buffered_overflow_and_committed_routes(router_ranked):
+    from types import SimpleNamespace
+    from freetoken.moe.offload_cache import OffloadMoeCache
+    from freetoken.moe.speculative_gpu import GPUExpertCache
+
+    device = torch.device("cuda")
+    cache = OffloadMoeCache(2, 8, 18, device, pool_of_layer=[0, 1], pool_sizes=[1, 1],
+                            buffer_slots=16, prefill_overlap=True)
+    values = torch.arange(16, dtype=torch.float32).view(2, 8, 1).expand(-1, -1, 4)
+    cache.set_bank_sources({name: [v.contiguous().pin_memory() for v in values] for name in ("gate_up", "down")})
+    cache.set_alphas(torch.arange(16, dtype=torch.float32), torch.ones(16))
+    ctrl = GPUExpertCache(cache, torch.cuda.current_stream(), max_loops=2, max_rows=4, inner_rows=4,
+                          top_k=5, prefetch=True, gap_capacity=3, layer_quota=0,
+                          accepted_prefix=True, compact_control=True, implementation="optimized",
+                          router_ranked=router_ranked, prefetch_top_k=3 if router_ranked else None)
+    ids = torch.tensor([[0, 5, 1, 4, 3], [1, 3, 2, 4, 0]] if router_ranked else
+                       [[4, 3, 0, 5, 1], [0, 4, 2, 3, 1]], device=device, dtype=torch.int32)
+    weights = torch.tensor([[2, 1, 5, 4, 3], [1, 2, 3, 4, 5]], device=device, dtype=torch.float32)
+    # A recognizable weight and scale expose local/physical slot confusion.
+    gemm = lambda c, x, w, s, *, views, alphas, **kw: ((views[0][s.long(), 0] + alphas[0][s.long()]) * w).sum(-1)
+    ctrl.begin(1)
+    ctrl.set_phase("preverify")
+    for li in range(2):
+        layer = SimpleNamespace(layer_id=li, _expert_gemm=gemm)
+        got = ctrl.route(layer, weights, weights, ids)
+        kept_weights = weights[:, 0] if router_ranked else 5
+        torch.testing.assert_close(got, 2 * (8 * li + torch.tensor([0., 1.], device=device)) * kept_weights)
+        assert ctrl.hint_history[0, li, 0].tolist() == [0, 5, 1, 4, 3]
+    # Two rows from different requests refer to the same four candidates. A
+    # rejected or padded fifth-ranked candidate cannot enter the gap plan.
+    retained = ctrl.hint_history[0, :, :1].repeat(1, 2, 1).contiguous()
+    ctrl.queue_gap_routes(retained, 1)
+    assert ctrl.refs[:, [0, 5, 1, 4, 3]].tolist() == [[2, 2, 2, 0 if router_ranked else 2, 0]] * 2
+    ctrl._plan_gap()
+    assert ctrl.gap_plan[3].item() == 0  # Equal value cannot displace the resident.
+    ctrl.heat[:, 5] = 1
+    ctrl._plan_gap()
+    assert ctrl.gap_plan[3].item() == 2
+    ctrl.gap_planned = True
+    ctrl.finish_loop(True)
+    ctrl.join_gap()
+    assert cache.slot_for_id[:, 5].tolist() == [0, 0]
+    assert cache.id_of_slot[:16].tolist() == [-1] * 16
+    ctrl.close()
+    ctrl.begin(2)
+    ctrl.set_phase("verify")
+    for li in range(2):
+        got = ctrl.route(SimpleNamespace(layer_id=li, _expert_gemm=gemm), weights, weights, ids)
+        torch.testing.assert_close(got, (2 * (8 * li + ids) * weights).sum(-1))
+    # A late lookahead still owns the only private slot. All mandatory weights
+    # must reside in scratch for this call without reclaiming that reservation.
+    cache.slot_for_id[1].fill_(-1)
+    cache.id_of_slot[-1] = -1
+    ctrl.pending[-1] = 1
+    got = ctrl.route(SimpleNamespace(layer_id=1, _expert_gemm=gemm), weights, weights, ids)
+    torch.testing.assert_close(got, (2 * (8 + ids) * weights).sum(-1))
+    assert cache.slot_for_id[1].max().item() == -1 and ctrl.pending[-1].item() == 1
+    ctrl.pending[-1] = 0
+    ctrl.close()
+    assert ctrl.request_metrics()["buffered_prefetch_first_used_full"] == 2
+    ctrl.heat.zero_()
+    for _ in range(4):
+        ctrl.commit_heat([1], 2)
+    ctrl.commit_heat([1], 2, torch.tensor([[1, 0]], device=device))
+    expect = torch.bincount(ids[0].long(), minlength=8) * 3 + torch.bincount(ids[1].long(), minlength=8)
+    assert torch.equal(ctrl.heat, expect.expand(2, -1))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_buffered_gap_rotates_and_redistributes_unused_quota():
+    from freetoken.moe.speculative_buffered import fair_gap
+
+    counts = torch.tensor([2, 0, 4, 3], dtype=torch.int32, device="cuda")
+    starts, allowed = torch.empty_like(counts), torch.empty_like(counts)
+    cursor = torch.zeros_like(counts[:1])
+    budget, total = torch.ones_like(cursor), torch.empty_like(cursor)
+    for want in ([1, 0, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]):
+        fair_gap[(1,)](counts, starts, allowed, budget, cursor, total, 4, 4, 8)
+        assert allowed.tolist() == want and total.item() == 1
+    budget.fill_(8)
+    fair_gap[(1,)](counts, starts, allowed, budget, cursor, total, 4, 4, 8)
+    assert allowed.tolist() == [2, 0, 3, 3] and total.item() == 8
+    assigned = [pos for start, n in zip(starts.tolist(), allowed.tolist()) for pos in range(start, start + n)]
+    assert sorted(assigned) == list(range(8))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("overlap", [False, True])
+def test_shared_buffer_reuse_preserves_private_experts(overlap):
+    from freetoken.moe.offload_cache import OffloadMoeCache
+
+    E = 7
+    shared = (2 if overlap else 1) * E
+    cache = OffloadMoeCache(2, E, shared + 5, torch.device("cuda"), pool_of_layer=[0, 1],
+                            pool_sizes=[2, 3], buffer_slots=shared, prefill_overlap=overlap)
+    sources = {name: [torch.randn(E, width).pin_memory() for _ in range(2)]
+               for name, width in (("gate_up", 128), ("down", 64))}
+    cache.set_bank_sources(sources)
+    cache.collect_stats = True
+    scales = torch.arange(2 * E, dtype=torch.float32)
+    cache.set_alphas(scales, -scales)
+    for li, routes, misses in [(0, [6, 0], 2), (0, [2, 0, 4, 6, 2], 2),
+                               (1, [0, 1, 2, 3, 4, 5, 6], 7), (0, [4, 6], 1)]:
+        ids = torch.tensor(routes, dtype=torch.int32, device="cuda")
+        cache.ensure_experts(li, ids)
+        cache.copy_missing()
+        assert int(cache.num_indices) == misses
+        a, b = cache.alphas_for_slots(li)
+        assert torch.equal(a[ids.long()].cpu(), scales[li * E + torch.tensor(routes)])
+        assert torch.equal(b[ids.long()], -a[ids.long()])
+        for name, view in zip(sources, cache.decode_bank_views(li)):
+            torch.testing.assert_close(view[ids.long()].cpu(), sources[name][li][routes], rtol=0, atol=0)
+    assert cache.lru_stats.tolist() == [[8, 5, 3], [7, 7, 1]]
+
+    owners, lookup, usage = cache.id_of_slot.clone(), cache.slot_for_id.clone(), cache.usage.clone()
+    private_weights = [bank[shared:].clone() for _, bank in cache.banks]
+    if overlap:
+        # Enqueue both copies and consume each stage on the compute stream, as with a late prefill.
+        cache.begin_prefill()
+        cache.prefetch_prefill_layer(0)
+        cache.prefetch_prefill_layer(1)
+        staged = []
+        for li in range(2):
+            staged.append([view.clone() for view in cache.wait_prefill_layer(li)])
+            cache.release_prefill_layer(li)
+        for li, row in enumerate(staged):
+            assert all(torch.equal(v.cpu(), src[li]) for v, (src, _) in zip(row, cache.banks))
+    else:
+        cache.materialize_layer(1)
+        cache.copy_missing()
+        assert all(torch.equal(bank[:E].cpu(), src[1]) for src, bank in cache.banks)
+    assert torch.equal(owners, cache.id_of_slot) and (owners[:shared] == -1).all()
+    assert torch.equal(lookup, cache.slot_for_id) and torch.equal(usage, cache.usage)
+    assert all(torch.equal(bank[shared:], private) for (_, bank), private in zip(cache.banks, private_weights))
+
+    if overlap and cache._copy_fused_ok:
+        cache.reset()
+        # The odd stage starts at E, but the owner table stores global IDs and
+        # the mapping stores local slots. Unrouted rows must stay invisible.
+        ids = torch.tensor([4, 6, 4], device="cuda", dtype=torch.int32)
+        hits = cache.prompt_frequencies(ids)
+        for bank in cache.stage_views(1, 1):
+            bank.fill_(float("nan"))
+        with cache.stage_routed_experts(1, hits) as views:
+            pass
+        cache.seed_empty_pool(1, hits, views)
+        assert cache.pool_state(1)[0].tolist() == [-1, E + 6, E + 4]
+        assert cache.slot_for_id[1].tolist() == [-1, -1, -1, -1, 2, -1, 1]
+        for name, view in zip(sources, cache.pool_bank_views(1)):
+            assert torch.equal(view[1:].cpu(), sources[name][1][[6, 4]])
+
+    cache.rebuild(shared + 2, [1, 1])
+    assert cache.prefill_overlap == overlap
+    routes = torch.zeros(1025, dtype=torch.int32, device="cuda")
+    cache.ensure_experts(1, routes.clone())
+    cache.copy_missing()
+    with torch.cuda.graph(graph := torch.cuda.CUDAGraph()):
+        slots = routes.clone()
+        cache.ensure_experts(1, slots)
+        cache.copy_missing()
+        observed = cache.decode_bank_views(1)[0][slots.long()]
+    for ids in ([0] * 1024 + [6], [5, 4] * 512 + [1]):
+        routes.copy_(torch.tensor(ids))
+        graph.replay()
+        assert torch.equal(observed.cpu(), sources["gate_up"][1][ids])
+
+
 def _hybrid_ensure_reference(st, layer, ids, weights, num_experts, pool, frac, mode, kernel_fetch):
     """One hybrid ensure call on CPU copies of the cache state, written from the LRU contract."""
     base, size = pool
@@ -1258,3 +1431,29 @@ def test_host_ram_fits_parallel_sizes_subdirectory_shards(tmp_path, monkeypatch)
 
     monkeypatch.setattr(builtins, "open", fake_open)
     assert not _host_ram_fits_parallel(str(tmp_path))
+
+
+@pytest.mark.parametrize("ordered", [False, True])
+def test_preverify_keeps_native_weights_for_top_routes_and_cache_hits(monkeypatch, ordered):
+    from types import SimpleNamespace as NS
+    from freetoken.layers import moe
+
+    ids = torch.tensor([[4, 2, 1], [3, 2, 0]], dtype=torch.int32)
+    # Gemma's per-expert multiplier makes the native rank differ from the final weight rank.
+    weights = torch.tensor([[.01, .95, .04], [.02, .75, .23]])
+    logits = None if ordered else torch.tensor([[0., 7., 1., 2., 3.], [5., 0., 1., 7., 0.]])
+    cache = NS(slot_for_id=torch.tensor([[-1, -1, 6, -1, -1]]), decode_target="gpu",
+               is_cpu_layer=lambda i: False, ensure_experts=lambda i, routes: None, copy_missing=lambda: None,
+               decode_bank_views=lambda i: (), alphas_for_slots=lambda i: None)
+    layer = NS(layer_id=0, offload_cache=cache,
+               _expert_gemm=lambda cache, x, w, routes, **unused: (w, routes))
+    batch = NS(preverify_top_h=1)
+    monkeypatch.setattr(moe, "get_active_batch", lambda: batch)
+    w, routes = moe.OffloadMoELayer._decode_routed(layer, None, weights, ids, router_logits=logits)
+    protected = torch.tensor([[1,1,0] if ordered else [0,1,1], [1,1,0]], dtype=torch.bool)
+    assert torch.equal(w, weights * protected)
+    assert torch.equal(routes[protected], ids[protected])
+    assert torch.equal(routes[~protected], torch.tensor([4 if ordered else 1, 3], dtype=ids.dtype))
+    batch.preverify_top_h = None
+    full_w, full_ids = moe.OffloadMoELayer._decode_routed(layer, None, weights, ids, router_logits=logits)
+    assert torch.equal(full_w, weights) and torch.equal(full_ids, ids)

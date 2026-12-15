@@ -64,8 +64,11 @@ class Qwen3Model(BaseOP):
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         x = self.embed_tokens.forward(input_ids)
         residual: torch.Tensor | None = None
-        for layer in self.layers.op_list:
+        features = get_global_ctx().batch.features
+        for i, layer in enumerate(self.layers.op_list):
             x, residual = layer.forward(x, residual)
+            if features is not None and i in features.wanted_layers:
+                features.layer_output(i, x, residual)
         return self.norm.forward(x, residual)[0]
 
 

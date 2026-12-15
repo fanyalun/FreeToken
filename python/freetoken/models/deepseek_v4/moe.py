@@ -137,7 +137,7 @@ class DSV4OffloadMoELayer(OffloadMoELayer):
             hidden_states,
             topk_weights,
             topk_ids,
-            views=cache.pool_bank_views(self.layer_id),
+            views=cache.decode_bank_views(self.layer_id),
             n=None,
             alphas=cache.alphas_for_slots(self.layer_id),
             is_prefill=True,

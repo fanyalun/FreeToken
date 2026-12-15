@@ -373,6 +373,19 @@ def test_engine_resolve_auto_moe_cache_size_maps_kwargs():
     size, _, _ = engine._resolve_auto_moe_cache_size(StubConfig(), StubBanks(), StubMethod())
     assert size == 5
 
+    cfg = StubConfig()
+    cfg.moe_cache_scope, cfg.moe_prefill_overlap = "per-layer-buffered", False
+    size, pages, overlap = engine._resolve_auto_moe_cache_size(cfg, StubBanks())
+    # Even with all eight experts resident, four separate rows are needed for serial prefill.
+    assert size == 12 and not overlap
+    assert pages * cache_per_page + size * expert_bytes_per_slot(StubBanks.sources) <= 8_000_000
+
+    cfg.moe_prefill_overlap = True
+    for cap, expected, dual in [(None, 16, True), (10, 10, True), (9, 9, False)]:
+        size, pages, overlap = engine._resolve_auto_moe_cache_size(cfg, StubBanks(), max_slots=cap)
+        assert (size, overlap) == (expected, dual)
+        assert pages * cache_per_page + size * expert_bytes_per_slot(StubBanks.sources) <= 8_000_000
+
 
 def test_fixed_mtp_budget_reserves_target_and_draft_pages_before_expert_slots():
     from freetoken.engine.engine import Engine
@@ -586,6 +599,10 @@ def test_moe_slot_pool_split(tmp_path):
 
     pools = make_pools(group_layers("per-layer", [0] * 4, [1] * 4), num_experts=16, min_num_slots=8, slot_limit=None)
     assert split_slots(41, pools) == [11, 10, 10, 10]
+    buffered = make_pools(group_layers("per-layer-buffered", [0] * 4, [1] * 4), 16, 1, None)
+    assert split_slots(41, buffered, buffer_slots=16) == [7, 6, 6, 6]
+    with pytest.raises(ValueError, match="shared buffer"):
+        split_slots(19, buffered, buffer_slots=16)
     with pytest.raises(ValueError, match="need"):
         split_slots(31, pools)
     with pytest.raises(ValueError, match="hold"):

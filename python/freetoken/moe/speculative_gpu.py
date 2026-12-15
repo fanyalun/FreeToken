@@ -24,6 +24,7 @@ STAT_NAMES = (
     "demand_prediction_reclaims", "prefetch_prediction_reclaims", "cache_conflict_windows",
     "cce_native_routes", "cce_replaced_routes", "cce_ready_routes",
     "moe_spec_layer_calls", "moe_spec_unique_experts", "moe_spec_budget_violations", "moe_spec_cold_experts",
+    "buffered_prefetch_first_used_pre", "buffered_prefetch_first_used_full",
 )
 
 BYTE_NAMES = ("preverify_demand_loads", "verify_demand_loads", "layer_prefetch_loads",
@@ -36,6 +37,7 @@ _MOE_SPEC_CALLS = tl.constexpr(STAT_NAMES.index("moe_spec_layer_calls"))
 _MOE_SPEC_UNIQUE = tl.constexpr(STAT_NAMES.index("moe_spec_unique_experts"))
 _MOE_SPEC_VIOLATIONS = tl.constexpr(STAT_NAMES.index("moe_spec_budget_violations"))
 _MOE_SPEC_COLD = tl.constexpr(STAT_NAMES.index("moe_spec_cold_experts"))
+_PREVERIFY_CACHE_CONFLICT = tl.constexpr(5)
 
 
 @triton.jit
@@ -129,6 +131,13 @@ def _prediction_victim(available, counts, usage, slots):
 
 
 @triton.jit
+def _prefetch_priority(position, column, layer, LAYERS: tl.constexpr, TOPK: tl.constexpr, WIDTH: tl.constexpr = 0):
+    if WIDTH:
+        return (layer * WIDTH + position) * TOPK + column
+    return (position * LAYERS + layer) * TOPK + column
+
+
+@triton.jit
 def _plan(ids, weights, mapping, pending, refs, history, ready_history, widths, final_history,
           queue, demand, output_slots, output_weights, cursor, stats, initial, prefetched, used,
           LAYER, LAYERS: tl.constexpr, EXPERTS: tl.constexpr, ROWS: tl.constexpr,
@@ -140,7 +149,11 @@ def _plan(ids, weights, mapping, pending, refs, history, ready_history, widths, 
           importance=None, TAU: tl.constexpr = 0.0, RETAIN_ROUTES: tl.constexpr = True,
           selected_mask=None, transfer_bytes=None, EXPERT_BYTES: tl.constexpr = 0, layer_transfer_bytes=None,
           row_mask=None, CACHE_PRIOR: tl.constexpr = False, MOE_SPEC_BUDGET: tl.constexpr = -1,
-          MOE_SPEC_KEEP_HITS: tl.constexpr = False):
+          MOE_SPEC_KEEP_HITS: tl.constexpr = False,
+          ROWS_PER_REQUEST: tl.constexpr = 0, row_positions=None, PREFETCH_TOP_K: tl.constexpr = 0,
+          prefetch_ids=None, PROTECT_TOP_K: tl.constexpr = 0, hint_history=None,
+          prefix_routes=None, PREFIX_WIDTH: tl.constexpr = 0, BUFFERED: tl.constexpr = False,
+          ROUTER_RANKED: tl.constexpr = False):
     k = tl.arange(0, N)
     rows = ROWS if valid_rows is None else tl.load(valid_rows)
     valid = k < rows * TOPK
@@ -163,9 +176,22 @@ def _plan(ids, weights, mapping, pending, refs, history, ready_history, widths, 
     if PREVERIFY:
         # Replacing a layer observation is idempotent during graph warmup/replay.
         base = (loop * LAYERS + LAYER) * INNER_ROWS * TOPK
-        old = tl.load(history + base + k, k < INNER_ROWS * TOPK, -1)
-        old_count = tl.histogram(old, E, mask=old >= 0)
+        hints = history if hint_history is None else hint_history
+        old = tl.load(hints + base + k, k < INNER_ROWS * TOPK, -1)
+        candidate, candidate_valid = e, valid
+        if prefetch_ids is not None:
+            # Routing can replace or omit native experts when restricting compute.
+            candidate = tl.load(prefetch_ids + k, valid_native, -1)
+            candidate_valid = valid_native & (candidate >= 0) & (candidate < EXPERTS)
+        column = k % TOPK
         new_count = tl.histogram(e, E, mask=valid)
+        old_mask = old >= 0
+        if PROTECT_TOP_K:
+            old_mask &= column < PROTECT_TOP_K
+            new_refs = tl.histogram(candidate, E, mask=candidate_valid & (column < PROTECT_TOP_K))
+        else:
+            new_refs = new_count
+        old_count = tl.histogram(old, E, mask=old_mask)
         if MOE_SPEC_BUDGET >= 0:
             unique = tl.sum((new_count > 0).to(tl.int32), 0)
             cold = tl.histogram(e, E, mask=valid & ~ready)
@@ -176,9 +202,12 @@ def _plan(ids, weights, mapping, pending, refs, history, ready_history, widths, 
             tl.atomic_add(stats + _MOE_SPEC_COLD, cold_unique)
             tl.atomic_add(stats + _MOE_SPEC_VIOLATIONS, (budgeted > MOE_SPEC_BUDGET).to(tl.int32))
         value = tl.load(refs + LAYER * EXPERTS + experts, experts < EXPERTS, 0)
-        tl.store(refs + LAYER * EXPERTS + experts,
-                 value + new_count - old_count if RETAIN_ROUTES else 0, experts < EXPERTS)
+        if not BUFFERED:
+            tl.store(refs + LAYER * EXPERTS + experts,
+                     value + new_refs - old_count if RETAIN_ROUTES else 0, experts < EXPERTS)
         tl.store(history + base + k, tl.where(valid, e, -1), k < INNER_ROWS * TOPK)
+        if hint_history is not None and (not BUFFERED or prefetch_ids is not None):
+            tl.store(hint_history + base + k, tl.where(candidate_valid, candidate, -1), k < INNER_ROWS * TOPK)
         tl.store(ready_history + base + k, ready, k < INNER_ROWS * TOPK)
         tl.store(widths + loop * LAYERS + LAYER, rows)
         columns = tl.arange(0, triton.next_power_of_2(TOPK))
@@ -187,7 +216,12 @@ def _plan(ids, weights, mapping, pending, refs, history, ready_history, widths, 
         neighbor_weights = tl.load(weights + neighbors, neighbor_valid, 0)
         better = ((neighbor_weights > w[:, None])
                   | ((neighbor_weights == w[:, None]) & (columns[None, :] < (k % TOPK)[:, None])))
-        rank = tl.sum((better & neighbor_valid).to(tl.int32), 1)
+        # Gemma's router returns IDs in rank order before applying its learned output scales.
+        rank = column if ROUTER_RANKED else tl.sum((better & neighbor_valid).to(tl.int32), 1)
+        if BUFFERED and prefetch_ids is None:
+            # Keep native rank even when a router backend returns its top-k unsorted.
+            dst = tl.where(valid, (k // TOPK) * TOPK + rank, k)
+            tl.store(hint_history + base + dst, tl.where(valid, e, -1), k < INNER_ROWS * TOPK)
         if CACHE_PRIOR:
             threshold_keep = valid
             tl.atomic_add(stats + _CCE_NATIVE, tl.sum(valid.to(tl.int32), 0))
@@ -209,7 +243,8 @@ def _plan(ids, weights, mapping, pending, refs, history, ready_history, widths, 
             w = w / tl.where(mass > 0, mass, 1)
     else:
         predicted_active = tl.load(refs + LAYER * EXPERTS + experts, experts < EXPERTS, 0) > 0
-        tl.store(refs + LAYER * EXPERTS + experts, 0, experts < EXPERTS)
+        if not BUFFERED:
+            tl.store(refs + LAYER * EXPERTS + experts, 0, experts < EXPERTS)
         tl.store(final_history + LAYER * MAX_ROWS * TOPK + k, e, valid)
         keep = valid
     if CHECK_PENDING and POLICY:
@@ -220,9 +255,26 @@ def _plan(ids, weights, mapping, pending, refs, history, ready_history, widths, 
     # A 256-expert reduction avoids a wide final-window query-by-query matrix.
     actual = tl.histogram(e, E, mask=valid) > 0
     if PREVERIFY:
-        retained = tl.gather(count, e, 0)
-        tl.atomic_min(queue + owner, k + LAYER * MAX_ROWS * TOPK,
-                      valid & (retained == 0) & (slot < 0))
+        candidate_owner = LAYER * EXPERTS + candidate
+        candidate_slot = slot if prefetch_ids is None else tl.load(mapping + candidate_owner, candidate_valid, -1)
+        row = k // TOPK
+        width: tl.constexpr = ROWS_PER_REQUEST or ROWS
+        position = row % width
+        if row_positions is not None:
+            position = (tl.load(row_positions + row, candidate_valid, 0)
+                        - tl.load(row_positions + row - position, candidate_valid, 0)).to(tl.int32)
+        eligible = candidate_valid & (candidate_slot < 0)
+        if PREFETCH_TOP_K:
+            eligible &= column < PREFETCH_TOP_K
+        if PROTECT_TOP_K:
+            first_round = loop == 0
+            if prefix_routes is not None:
+                first = tl.load(prefix_routes + (row // width) * PREFIX_WIDTH * TOPK, candidate_valid, -1)
+                first_round = first < 0
+            eligible &= first_round & (row % width < 2)
+        priority = _prefetch_priority(position, column, LAYER, LAYERS, TOPK)
+        if not BUFFERED:
+            tl.atomic_min(queue + candidate_owner, priority, eligible)
         tl.atomic_add(stats + 2, tl.sum(valid_native.to(tl.int32), 0))
         tl.atomic_add(stats + 3, tl.sum(keep.to(tl.int32), 0))
     else:
@@ -279,7 +331,8 @@ def _prefetch_budget(weights, cpu_ids, copies, budget,
                      SIZE: tl.constexpr, EXPERTS: tl.constexpr, N: tl.constexpr, E: tl.constexpr,
                      COPY_US: tl.constexpr, LAUNCH_US: tl.constexpr,
                      GPU_FIXED_US: tl.constexpr, GPU_ROUTE_US: tl.constexpr, CPU_EXPERT_US: tl.constexpr,
-                     DEMAND_COPY_US: tl.constexpr, LIMIT: tl.constexpr):
+                     DEMAND_COPY_US: tl.constexpr, LIMIT: tl.constexpr, ROUND_UP: tl.constexpr = False,
+                     tail_us=None, HEADROOM: tl.constexpr = 1.0):
     r = tl.arange(0, N)
     gpu = tl.sum((tl.load(weights + r, r < SIZE, 0) != 0).to(tl.int32), 0)
     cpu_time = 0.0
@@ -289,16 +342,20 @@ def _prefetch_budget(weights, cpu_ids, copies, budget,
         unique = tl.sum((counts > 0).to(tl.int32), 0)
         cpu_time = tl.maximum(0.0, unique * CPU_EXPERT_US - tl.load(copies) * DEMAND_COPY_US - LAUNCH_US)
     window = tl.maximum(GPU_FIXED_US + gpu * GPU_ROUTE_US, cpu_time)
-    count = tl.floor(tl.maximum(0.0, window - LAUNCH_US) / COPY_US).to(tl.int32)
-    tl.store(budget, tl.minimum(count, LIMIT))
+    if tail_us is not None:
+        window += tl.load(tail_us)
+    copies_fit = tl.maximum(0.0, HEADROOM * window - LAUNCH_US) / COPY_US
+    count = tl.ceil(copies_fit) if ROUND_UP else tl.floor(copies_fit)
+    tl.store(budget, tl.minimum(count.to(tl.int32), LIMIT))
 
 
 @triton.jit
-def _count_gap_layer_bytes(owners, count, counters, EXPERTS: tl.constexpr, BYTES: tl.constexpr, N: tl.constexpr):
+def _count_cross_layer_bytes(owners, count, counters, EXPERTS: tl.constexpr, BYTES: tl.constexpr,
+                             N: tl.constexpr, INDEX: tl.constexpr):
     k = tl.arange(0, N)
     valid = k < tl.load(count)
     owner = tl.load(owners + k, valid, 0)
-    tl.atomic_add(counters + (owner // EXPERTS) * 7 + 3, BYTES, valid)
+    tl.atomic_add(counters + (owner // EXPERTS) * 7 + INDEX, BYTES, valid)
 
 
 @triton.jit
@@ -324,11 +381,12 @@ def _admit(mapping, owners_ptr, usage_ptr, clock_ptr, refs, pending_ptr, demand,
         if GAP and owner_pools is not None:
             desired &= tl.load(owner_pools + e, e < limit, -1) == POOL
         order = priority
-        active = tl.full((C,), False, tl.int1)
     else:
         counts = tl.load(demand + e, e < EXPERTS, 0)
         desired = (e < EXPERTS) & (counts > 0)
         order = e
+    active = tl.full((C,), False, tl.int1)
+    if not GAP:
         cached_local = cached - LAYER * EXPERTS
         active = (cached_local >= 0) & (cached_local < EXPERTS)
         active &= tl.load(demand + tl.maximum(tl.minimum(cached_local, EXPERTS - 1), 0), c < SLOTS, 0) > 0
@@ -391,9 +449,15 @@ def _admit_optimized(mapping, owners_ptr, usage_ptr, clock_ptr, refs, pending_pt
            PREFETCH: tl.constexpr, QUOTA: tl.constexpr, GAP: tl.constexpr,
            C: tl.constexpr, E: tl.constexpr, PREVERIFY: tl.constexpr = False,
            VERIFY_PREFETCH: tl.constexpr = False, CURRENT_LAYER: tl.constexpr = -1,
-           verify_prefetched=None, cache_conflict=None, control=None,
+           verify_ready=None, cache_conflict=None, control=None,
            owner_pools=None, POOL: tl.constexpr = 0, quota_remaining=None,
-           REF_ADMISSION: tl.constexpr = True):
+           REF_ADMISSION: tl.constexpr = True, DEMAND_RESERVE: tl.constexpr = 0,
+           prefix_queue=None, prefix_inflight=None, FILTER_VERIFY_ROUTES: tl.constexpr = False,
+           PREFETCH_CUTOFF: tl.constexpr = -1, PROTECT: tl.constexpr = False):
+    if PREVERIFY and PROTECT:
+        if tl.load(error) != 0:
+            tl.store(plan_count, 0)
+            return
     if control is not None:
         if (tl.load(control + 3) != 0) | (tl.load(control + 4) != 0) | (tl.load(control + 5) == 0) | (tl.load(control + 2) != 0):
             tl.store(plan_count, 0)
@@ -406,13 +470,27 @@ def _admit_optimized(mapping, owners_ptr, usage_ptr, clock_ptr, refs, pending_pt
     if PREFETCH:
         reference_counts = tl.load(refs + base + e, e < limit, 0)
         if VERIFY_PREFETCH:
+            tl.store(verify_ready + LAYER, 0)
             order = e
             desired = (e < limit) & (slots < 0) & (reference_counts > 0)
+            if FILTER_VERIFY_ROUTES:
+                desired &= tl.load(queue + base + e, e < limit, 2147483647) < 2147483647
+        elif prefix_queue is not None:
+            order = tl.load(prefix_queue + e, e < limit, 2147483647)
+            current_layer = (e < limit) & (e // EXPERTS == LAYER)
+            current = tl.load(queue + e, current_layer, 2147483647)
+            # Keep every accepted-prefix candidate ahead of this round's guesses.
+            fallback_offset: tl.constexpr = 1 << 30
+            order = tl.minimum(order, tl.where(current < fallback_offset, current + fallback_offset, 2147483647))
+            inflight = tl.load(prefix_inflight + e, e < limit, 1) != 0
+            desired = (e < limit) & (slots < 0) & ~inflight & (order < 2147483647)
         else:
             order = tl.load(queue + base + e, e < limit, 2147483647)
             desired = (e < limit) & (slots < 0) & (order < 2147483647)
         if GAP and owner_pools is not None:
             desired &= tl.load(owner_pools + e, e < limit, -1) == POOL
+        if PREFETCH_CUTOFF >= 0 and not VERIFY_PREFETCH:
+            desired &= base + e < PREFETCH_CUTOFF * EXPERTS
         wanted = tl.minimum(tl.sum(desired.to(tl.int32), 0), QUOTA)
         if quota_remaining is not None:
             wanted = tl.minimum(wanted, tl.load(quota_remaining))
@@ -428,7 +506,8 @@ def _admit_optimized(mapping, owners_ptr, usage_ptr, clock_ptr, refs, pending_pt
         order = e
         successful = tl.sum(requested.to(tl.int32), 0)
     count = 0
-    if tl.sum(desired.to(tl.int32), 0) > 0:
+    has_work = wanted > 0 if PREFETCH else tl.sum(desired.to(tl.int32), 0) > 0
+    if has_work:
         c = tl.arange(0, C)
         cached = tl.load(owners_ptr + c, c < SLOTS, -1)
         usage = tl.load(usage_ptr + c, c < SLOTS, 9223372036854775807)
@@ -437,40 +516,55 @@ def _admit_optimized(mapping, owners_ptr, usage_ptr, clock_ptr, refs, pending_pt
         protected = prediction_counts > 0
         pending = tl.load(pending_ptr + c, c < SLOTS, 1) != 0
         active = tl.full((C,), False, tl.int1)
-        if PREFETCH and not GAP:
-            local = cached - CURRENT_LAYER * EXPERTS
+        if PREFETCH and (not GAP or prefix_queue is not None):
+            demand_layer = LAYER if prefix_queue is not None else CURRENT_LAYER
+            local = cached - demand_layer * EXPERTS
             active = (local >= 0) & (local < EXPERTS)
             active &= tl.load(demand + tl.minimum(tl.maximum(local, 0), EXPERTS - 1), c < SLOTS, 0) > 0
         if not PREFETCH:
             local = cached - base
             active = (local >= 0) & (local < EXPERTS)
             active &= tl.load(demand + tl.minimum(tl.maximum(local, 0), EXPERTS - 1), c < SLOTS, 0) > 0
+        if VERIFY_PREFETCH and PREFETCH_CUTOFF > 0:
+            cached_layer = cached // EXPERTS
+            active |= protected & (cached_layer > CURRENT_LAYER) & (cached_layer < PREFETCH_CUTOFF)
+        eligible = (c < SLOTS) & ~pending & ~active
+        if PREVERIFY and PROTECT:
+            eligible &= ~protected
+            if not PREFETCH:
+                misses = tl.sum(desired.to(tl.int32), 0)
+                if misses > tl.sum(eligible.to(tl.int32), 0):
+                    tl.store(error, _PREVERIFY_CACHE_CONFLICT)
+                    tl.store(cache_conflict, 1)
+                    tl.store(plan_count, 0)
+                    return
         running = True
-        budget = QUOTA if PREFETCH else EXPERTS
-        if quota_remaining is not None:
-            budget = tl.minimum(budget, tl.load(quota_remaining))
+        budget = wanted if PREFETCH else EXPERTS
+        if PREFETCH and DEMAND_RESERVE:
+            available = tl.sum(((c < SLOTS) & ~pending).to(tl.int32), 0)
+            if PREVERIFY and PROTECT:
+                available = tl.sum(((c < SLOTS) & ~pending & ~protected).to(tl.int32), 0)
+            budget = tl.minimum(budget, tl.maximum(0, available - DEMAND_RESERVE))
         while (tl.sum(desired.to(tl.int32), 0) > 0) & running & (count < budget):
+            slot = _prediction_victim(eligible, victim_counts, usage, c)
             candidates = desired
             if PREFETCH and REF_ADMISSION:
-                hottest = tl.max(tl.where(desired, reference_counts, -1), 0)
-                candidates &= reference_counts == hottest
+                victim = tl.sum(tl.where(c == slot, victim_counts, 0), 0)
+                candidates &= reference_counts > victim
+                if VERIFY_PREFETCH:
+                    hottest = tl.max(tl.where(candidates, reference_counts, -1), 0)
+                    candidates &= reference_counts == hottest
             priority = tl.min(tl.where(candidates, order, 2147483647), 0)
             expert = tl.min(tl.where(candidates & (order == priority), e, 2147483647), 0)
-            rank = tl.sum(tl.where(e == expert, ranks, 0), 0)
-            eligible = (c < SLOTS) & ~pending & ~active
-            slot = _prediction_victim(eligible, victim_counts, usage, c)
-            admitted = slot != 2147483647
-            if PREFETCH and REF_ADMISSION:
-                incoming = tl.sum(tl.where(e == expert, reference_counts, 0), 0)
-                victim = tl.sum(tl.where(c == slot, victim_counts, 0), 0)
-                admitted &= incoming > victim
+            rank = 0 if PREFETCH else tl.sum(tl.where(e == expert, ranks, 0), 0)
+            admitted = (slot != 2147483647) & (expert != 2147483647)
             if not admitted:
                 if not PREFETCH:
                     tl.store(error, 1)
                     successful = rank - 1
                 running = False
             else:
-                if PREVERIFY and cache_conflict is not None:
+                if PREVERIFY and not PROTECT and cache_conflict is not None:
                     reclaimed = tl.sum(((c == slot) & protected).to(tl.int32), 0)
                     if reclaimed:
                         tl.store(cache_conflict, 1)
@@ -479,22 +573,28 @@ def _admit_optimized(mapping, owners_ptr, usage_ptr, clock_ptr, refs, pending_pt
                 previous = tl.sum(tl.where(c == slot, cached, 0), 0)
                 if previous >= 0:
                     tl.store(mapping + previous, -1)
-                tl.store(mapping + owner, slot)
-                tl.store(owners_ptr + slot, owner)
+                if VERIFY_PREFETCH or prefix_queue is not None:
+                    # Keep the slot reserved but invisible to demand until the copy finishes.
+                    tl.store(owners_ptr + slot, -1)
+                else:
+                    tl.store(mapping + owner, slot)
+                    tl.store(owners_ptr + slot, owner)
+                    tl.store(prefetched + owner, PREFETCH)
                 tl.store(pending_ptr + slot, 1)
                 tl.store(plan_owners + count, owner)
                 tl.store(plan_src + count, owner % EXPERTS)
                 tl.store(plan_slots + count, slot)
-                tl.store(prefetched + owner, PREFETCH)
-                if VERIFY_PREFETCH:
-                    tl.store(verify_prefetched + owner, 1)
                 if PREFETCH:
                     successful += 1
                     rank = successful
                     if not VERIFY_PREFETCH:
                         tl.store(queue + owner, 2147483647)
+                    if prefix_queue is not None:
+                        if not PROTECT:
+                            tl.store(prefix_queue + owner, 2147483647)
+                        tl.store(prefix_inflight + owner, 1)
                 tl.store(usage_ptr + slot, clock + rank)
-                pending |= c == slot
+                eligible &= c != slot
                 count += 1
             desired &= e != expert
     if not PREFETCH:
@@ -510,7 +610,7 @@ def _admit_optimized(mapping, owners_ptr, usage_ptr, clock_ptr, refs, pending_pt
             tl.atomic_add(stats + 14, count)
             tl.atomic_add(stats + 16, wanted - count)
         else:
-            tl.atomic_add(stats + (10 if GAP else 9), count)
+            tl.atomic_add(stats + (10 if GAP and prefix_queue is None else 9), count)
     else:
         tl.atomic_add(stats + (12 if PREVERIFY else 13), count)
 
@@ -518,11 +618,13 @@ def _admit_optimized(mapping, owners_ptr, usage_ptr, clock_ptr, refs, pending_pt
 @triton.jit
 def _resolve(mapping, pending, local_ids, slots, weights, plan_slots, plan_count,
              LAYER, EXPERTS: tl.constexpr, SIZE: tl.constexpr, N: tl.constexpr,
-             valid_rows=None, TOPK: tl.constexpr = 1):
+             valid_rows=None, TOPK: tl.constexpr = 1, error=None):
     k = tl.arange(0, N)
     valid = k < SIZE
     if valid_rows is not None:
         valid &= k < tl.load(valid_rows) * TOPK
+    if error is not None:
+        valid &= tl.load(error) == 0
     e = tl.load(local_ids + k, valid, 0)
     valid &= e >= 0
     slot = tl.load(mapping + LAYER * EXPERTS + e, valid, -1)
@@ -542,12 +644,42 @@ def _ready(pending, slots, count, N: tl.constexpr):
 
 
 @triton.jit
-def _retire_verify(pending, slots, count, N: tl.constexpr):
-    k = tl.arange(0, N)
-    n = tl.load(count)
-    s = tl.load(slots + k, k < n, 0)
-    tl.store(pending + s, 0, k < n)
-    tl.store(count, 0)
+def _signal_verify_prefetch(ready, count, layer):
+    # Only the compute stream publishes cache mappings.
+    if tl.load(count) > 0:
+        tl.atomic_xchg(ready + layer, 1, sem="release", scope="gpu")
+
+
+@triton.jit
+def _publish_verify_prefetch(mapping, owners, pending, prefetched, verify_prefetched,
+                             plan_owners, plan_slots, counts, ready, layer_offsets,
+                             CAPACITY: tl.constexpr, N: tl.constexpr, first_layer, DRAIN: tl.constexpr = False,
+                             prefix_inflight=None, unused_prefetch=None):
+    layer = first_layer + tl.program_id(0)
+    count = tl.load(counts + layer)
+    if count > 0:
+        if DRAIN:
+            done = tl.load(ready + layer) != 0
+        else:
+            done = tl.atomic_add(ready + layer, 0, sem="acquire", scope="gpu") != 0
+        if done or DRAIN:
+            k = tl.arange(0, N)
+            owner = tl.load(plan_owners + layer * CAPACITY + k, k < count, 0)
+            slot = tl.load(plan_slots + layer * CAPACITY + k, k < count, 0)
+            offset = tl.load(layer_offsets + layer)
+            # A late copy must leave the slot installed by demand in place.
+            publish = done & (k < count) & (tl.load(mapping + owner, k < count, -1) < 0)
+            tl.store(mapping + owner, slot, publish)
+            tl.store(owners + offset + slot, tl.where(publish, owner, -1), k < count)
+            tl.store(pending + offset + slot, 0, k < count)
+            tl.store(prefetched + owner, 1, publish)
+            if unused_prefetch is not None:
+                tl.store(unused_prefetch + owner, 1, publish)
+            if prefix_inflight is not None:
+                tl.store(prefix_inflight + owner, 0, k < count)
+            if not DRAIN and verify_prefetched is not None:
+                tl.store(verify_prefetched + owner, 1, publish)
+            tl.store(counts + layer, 0)
 
 
 @triton.jit
@@ -605,27 +737,78 @@ def _copy_global_vectorized(src_ptrs, dst_ptrs, feature_bytes, owners, slots, co
 
 
 @triton.jit
+def _gap_routes(routes, refs, queue, WIDTH: tl.constexpr, SIZE: tl.constexpr, TOPK: tl.constexpr,
+                LAYERS: tl.constexpr, EXPERTS: tl.constexpr, N: tl.constexpr, E: tl.constexpr,
+                PREFETCH_TOP_K: tl.constexpr = 0, PROTECT_TOP_K: tl.constexpr = 0, BUFFERED: tl.constexpr = False):
+    layer = tl.program_id(0)
+    k = tl.arange(0, N)
+    e = tl.arange(0, E)
+    ids = tl.load(routes + layer * SIZE + k, k < SIZE, -1)
+    valid = ids >= 0
+    column = k % TOPK
+    if refs is not None:
+        counts = tl.histogram(ids, E, mask=valid & (column < (PROTECT_TOP_K or TOPK)))
+        tl.store(refs + layer * EXPERTS + e, counts, e < EXPERTS)
+    if PREFETCH_TOP_K:
+        valid &= column < PREFETCH_TOP_K
+    priority = column if BUFFERED else _prefetch_priority(k // TOPK % WIDTH, column, layer, LAYERS, TOPK, WIDTH if PROTECT_TOP_K else 0)
+    tl.atomic_min(queue + layer * EXPERTS + ids, priority, valid)
+
+
+@triton.jit
+def _limit_gap_candidates(queue, mapping, budget, SIZE: tl.constexpr, N: tl.constexpr):
+    k = tl.arange(0, N)
+    priority = tl.load(queue + k, k < SIZE, 2147483647)
+    missing = tl.load(mapping + k, k < SIZE, -1) < 0
+    candidates = (k < SIZE) & missing & (priority < 2147483647)
+    limit = tl.load(budget)
+    if tl.sum(candidates.to(tl.int32), 0) > limit:
+        key = priority.to(tl.int64) * SIZE + k
+        remaining = candidates
+        for _ in range(limit):
+            first = tl.min(tl.where(remaining, key, 9223372036854775807), 0)
+            remaining &= key != first
+        tl.store(queue + k, 2147483647, remaining)
+
+
+@triton.jit
 def _decide(refs, history, widths, queue, consumed, LOOP, LAYERS: tl.constexpr,
             EXPERTS: tl.constexpr, TOPK: tl.constexpr, E: tl.constexpr,
             protected=None, error=None, DEVICE_COUNT: tl.constexpr = False,
-            INNER_ROWS: tl.constexpr = 4, context=None, mapping=None):
+            INNER_ROWS: tl.constexpr = 4, context=None, mapping=None, REQUEUE: tl.constexpr = False,
+            PROTECT_TOP_K: tl.constexpr = 0, prefix_queue=None, PREFETCH_TOP_K: tl.constexpr = 0,
+            MAX_ROWS: tl.constexpr = 0, offset=0, BUFFERED: tl.constexpr = False):
     if context is not None:
         LOOP = tl.load(context + 2)
+        offset = tl.load(context + 3)
     if DEVICE_COUNT:
-        if tl.load(error) != 0:
+        failure = tl.load(error)
+        if (failure != 0) & (failure != _PREVERIFY_CACHE_CONFLICT):
             return
-        consumed = tl.load(consumed)
+        consumed = tl.where(failure == _PREVERIFY_CACHE_CONFLICT, 0, tl.load(consumed))
     layer = tl.program_id(0)
     k = tl.arange(0, triton.next_power_of_2(INNER_ROWS * TOPK))
     base = (LOOP * LAYERS + layer) * INNER_ROWS * TOPK
     width = tl.load(widths + LOOP * LAYERS + layer)
     ids = tl.load(history + base + k, k < width * TOPK, -1)
     rejected = k // TOPK >= consumed
-    counts = tl.histogram(ids, E, mask=rejected & (ids >= 0))
+    column = k % TOPK
+    observe = ~rejected if BUFFERED else rejected
+    counts = tl.histogram(ids, E, mask=observe & (ids >= 0) & (column < (PROTECT_TOP_K or TOPK)))
     e = tl.arange(0, E)
-    value = tl.load(refs + layer * EXPERTS + e, e < EXPERTS, 0) - counts
+    value = tl.load(refs + layer * EXPERTS + e, e < EXPERTS, 0) + (counts if BUFFERED else -counts)
     tl.store(refs + layer * EXPERTS + e, value, e < EXPERTS)
-    tl.store(queue + layer * EXPERTS + e, 2147483647, (e < EXPERTS) & (value == 0))
+    if prefix_queue is not None:
+        priority = column if BUFFERED else _prefetch_priority(offset + k // TOPK, column, layer, LAYERS, TOPK, MAX_ROWS)
+        tl.atomic_min(prefix_queue + layer * EXPERTS + ids, priority,
+                      ~rejected & (ids >= 0) & (column < PREFETCH_TOP_K))
+    elif REQUEUE:
+        tl.store(queue + layer * EXPERTS + e, 2147483647, e < EXPERTS)
+        tl.debug_barrier()
+        priority = _prefetch_priority(k // TOPK, k % TOPK, layer, LAYERS, TOPK)
+        tl.atomic_min(queue + layer * EXPERTS + ids, priority, ~rejected & (ids >= 0))
+    else:
+        tl.store(queue + layer * EXPERTS + e, 2147483647, (e < EXPERTS) & (value == 0))
     if DEVICE_COUNT:
         resident = tl.full((E,), True, tl.int1)
         if mapping is not None:
@@ -656,6 +839,7 @@ def _control(tokens, consumed, accepted, terminal, error, protected, pending, ou
     failure = tl.load(error)
     total, blocked, width, stop = 0, 0, 0, 0
     if INNER:
+        conflict = failure == _PREVERIFY_CACHE_CONFLICT
         layers = tl.arange(0, triton.next_power_of_2(LAYERS))
         total = tl.sum(tl.load(protected + layers, layers < LAYERS, 0), 0)
         width = tl.maximum(0, tl.minimum(DEPTH + 1,
@@ -667,6 +851,10 @@ def _control(tokens, consumed, accepted, terminal, error, protected, pending, ou
             failure = tl.where(blocked != 0, 2, failure)
         pressure = (total + width * ROUTES > SLOTS) & (not CPU_FALLBACK) & (not RUNTIME_ADMISSION)
         stop = tl.where(completed >= MAX_LOOPS, 1, tl.where(pressure, 2, 0))
+        if conflict:
+            count, width, stop = 0, 0, 3
+            failure = tl.where(failure == _PREVERIFY_CACHE_CONFLICT, 0, failure)
+            tl.store(error, failure)
     # Carry reclamation diagnostics in the existing control readback.
     blocked = blocked.to(tl.int64)
     if cache_conflict is not None:
@@ -701,11 +889,14 @@ class GPUExpertCache:
         config = engine.config
         hybrid = (getattr(config, "moe_strategy", "offload") == "hybrid"
                   and getattr(config, "speculative_expert_scheduler", "gpu") == "gpu")
-        from freetoken.engine.speculative_prefetch import resolve_prefetch_rates
+        cutoff = getattr(config, "speculative_prefetch_cutoff", None)
+        from freetoken.engine.speculative_prefetch import resolve_prefetch_rates, uses_accepted_prefix
+        accepted_prefix = uses_accepted_prefix(config)
         auto = (config.speculative_prefetch_layer_experts is None and config.speculative_prefetch_layer_quotas is None,
                 config.speculative_verify_prefetch_layer_experts is None and config.speculative_verify_prefetch_layer_quotas is None,
                 config.speculative_prefetch_gap_capacity is None)
-        rates = (resolve_prefetch_rates(engine, preverify_rows=inner_rows, verify_rows=max_rows)
+        rates = (resolve_prefetch_rates(engine, preverify_rows=inner_rows if auto[0] or auto[2] else None,
+                                        verify_rows=max_rows if auto[1] else None)
                  if config.speculative_prefetch and any(auto) else None)
         options = dict(
             max_loops=max_loops, max_rows=max_rows, inner_rows=inner_rows,
@@ -722,15 +913,18 @@ class GPUExpertCache:
             compact_control=getattr(config, "speculative_compact_control", True),
             implementation=getattr(config, "speculative_execution_implementation", "reference"),
             hybrid_phases=tuple(config.speculative_hybrid_phases) if hybrid else (),
-            prefetch_rates=rates, auto_prefetch=auto,
+            prefetch_rates=rates, auto_prefetch=auto, prefetch_cutoff=cutoff,
+            accepted_prefix=accepted_prefix,
+            prefetch_top_k=getattr(config, "speculative_prefetch_top_k", None) if accepted_prefix else None,
         )
         if rates is not None:
             experts = engine.moe_offload_cache.num_experts
             if auto[0]:
                 options["layer_quotas"] = tuple(experts if p is not None else 0 for p in rates[0])
             if auto[1]:
+                distance = max(1, cutoff or 0)
                 options["verify_layer_quotas"] = tuple(
-                    experts if i and rates[1][i - 1] is not None and p is not None else 0
+                    experts if i >= distance and rates[1][i - distance] is not None and p is not None else 0
                     for i, p in enumerate(rates[1]))
             if auto[2] and any(p is None for p in rates[0]):
                 options["gap_capacity"] = 0
@@ -743,15 +937,20 @@ class GPUExpertCache:
                  inner_rows=4, layer_quotas=None, demand_fence=False,
                  verify_layer_quota=0, verify_layer_quotas=None,
                  hybrid_phases=(), preverify_policy=None, preverify_top_k=None,
-                 prefetch_rates=None, auto_prefetch=(False, False, False)):
+                 prefetch_rates=None, auto_prefetch=(False, False, False),
+                 prefetch_cutoff=None, accepted_prefix=False, prefetch_top_k=None, router_ranked=False):
         from .preverify_policy import PreverifyPolicy
+        self.buffered = bool(getattr(cache, "buffer_slots", 0))
+        if self.buffered and implementation != "optimized":
+            raise ValueError("buffered speculative scheduling requires optimized GPU execution")
         if preverify_top_k is not None:
             if type(preverify_top_k) is not int or not 0 <= preverify_top_k <= top_k:
                 raise ValueError("Pre-Verify top-k must fit the native routing width")
             if preverify_policy is not None and preverify_policy.top_k != preverify_top_k:
                 raise ValueError("Pre-Verify top-k conflicts with policy")
+        default_top_k = 1 if self.buffered else 4
         self.preverify_policy = preverify_policy or PreverifyPolicy(
-            top_k=4 if preverify_top_k is None else preverify_top_k)
+            top_k=default_top_k if preverify_top_k is None else preverify_top_k)
         self.preverify_top_k = self.preverify_policy.top_k
         if self.preverify_policy.replacement == "identity" and renormalize:
             raise ValueError("identity replacement requires original expert weights")
@@ -806,6 +1005,14 @@ class GPUExpertCache:
         self.retain_routes = True
         optimized = implementation == "optimized"
         self.optimize_admission = self.optimize_copy = self.cross_layer_prefetch = self.stage_candidates = optimized
+        if prefetch_cutoff is not None and (
+                type(prefetch_cutoff) is not int or not 0 <= prefetch_cutoff <= cache.num_layers
+                or not optimized or cache.decode_target != "gpu"):
+            raise ValueError("prefetch cutoff must be a MoE layer count with optimized GPU offload")
+        self.prefetch_cutoff = prefetch_cutoff
+        self.verify_prefetch_distance = max(1, prefetch_cutoff or 0)
+        if prefetch_cutoff == 0:
+            gap_capacity = 0
         self.layer_quota, self.gap_capacity = layer_quota, gap_capacity
         self.prefetch_rates = prefetch_rates
         self.auto_preverify, self.auto_verify, self.auto_gap = auto_prefetch
@@ -821,25 +1028,51 @@ class GPUExpertCache:
                 or verify_layer_quotas[0] != 0):
             raise ValueError("verify prefetch quotas require one nonnegative integer per layer and first quota 0")
         quotas = tuple(verify_layer_quotas) if verify_layer_quotas is not None else (0,) + (verify_layer_quota,) * (cache.num_layers - 1)
-        self.verify_layer_quotas = quotas if prefetch else (0,) * cache.num_layers
+        self.verify_layer_quotas = tuple(q if prefetch and i >= self.verify_prefetch_distance else 0
+                                         for i, q in enumerate(quotas))
         self.verify_prefetch_enabled = any(self.verify_layer_quotas)
         if self.verify_prefetch_enabled and (not optimized or not compact_control):
             raise ValueError("verify prefetch requires optimized compact GPU execution")
         self.demand_fence = demand_fence
         self.max_loops, self.max_rows, self.top_k = max_loops, max_rows, top_k
+        self.protected_top_k = min(4, top_k) if (accepted_prefix or self.buffered) and optimized else 0
+        self.router_ranked = router_ranked
+        if router_ranked and prefetch_top_k is not None:
+            self.protected_top_k = min(self.protected_top_k, prefetch_top_k)
+        prefetch_limit = self.protected_top_k or top_k
+        self.prefetch_top_k = prefetch_limit if prefetch_top_k is None else prefetch_top_k
+        if type(self.prefetch_top_k) is not int or not 1 <= self.prefetch_top_k <= prefetch_limit:
+            raise ValueError(f"Prefetch top-k must be between 1 and {prefetch_limit}")
+        self.filter_verify_routes = False
         self.inner_rows, self.valid_rows = inner_rows, None
         self.eos_mask = None
         self.plan_capacity = max(cache.num_experts, min(max(0, gap_capacity - 1), cache.num_layers * cache.num_experts))
         self.copy_stream = torch.cuda.Stream(device=cache.device)
         self.refs = torch.zeros_like(cache.slot_for_id, dtype=torch.int32)
+        self.unused_prefetch = torch.zeros_like(self.refs, dtype=torch.bool) if self.buffered else None
         self.pending = torch.zeros_like(cache.id_of_slot)
         self.pool_pending = [self.pending[base:base + size]
                              for base, size in zip(cache.pool_bases, cache.pool_sizes)]
         self.layer_offsets = torch.tensor([cache.pool_bases[p] for p in cache.pool_of_layer],
                                           dtype=torch.int32, device=cache.device)
+        if self.buffered:
+            self.layer_sizes = torch.tensor([cache.pool_sizes[p] for p in cache.pool_of_layer],
+                                            dtype=torch.int32, device=cache.device)
+            self.heat = torch.zeros_like(self.refs)
+            self.heat_history = torch.zeros((4, *self.heat.shape), dtype=torch.int32, device=cache.device)
+            self.heat_index = 0
+            self.pair_owners = torch.empty_like(self.refs)
+            self.pair_slots = torch.empty_like(self.refs)
+            self.pair_counts = torch.zeros_like(self.layer_sizes)
+            self.gap_starts = torch.empty_like(self.layer_sizes)
+            self.gap_allowed = torch.empty_like(self.layer_sizes)
+            self.gap_cursor = torch.zeros(1, dtype=torch.int32, device=cache.device)
+            self.bank_views = tuple(cache.bank_caches.values())
+            self.bank_ptrs = torch.tensor([b.data_ptr() for b in self.bank_views], dtype=torch.int64, device=cache.device)
         self.owner_pools = torch.tensor(cache.pool_of_layer, dtype=torch.int32,
                                         device=cache.device).repeat_interleave(cache.num_experts)
         self.queue = torch.full_like(cache.slot_for_id, 2147483647)
+        self.prefix_queue = None
         self.initial = torch.zeros_like(cache.slot_for_id, dtype=torch.bool)
         self.prefetched_device = torch.zeros_like(self.initial)
         self.used_device = torch.zeros_like(self.initial)
@@ -862,6 +1095,9 @@ class GPUExpertCache:
                              for li in range(cache.num_layers)]
         shape = (max_loops, cache.num_layers, inner_rows, top_k)
         self.history = torch.full(shape, -1, dtype=torch.int32, device=cache.device)
+        self.hint_history = (torch.full_like(self.history, -1)
+                             if self.buffered or (self.protected_top_k and self.preverify_policy.kind in ("cache_prior", "moe_spec"))
+                             else self.history)
         self.ready_history = torch.zeros(shape, dtype=torch.bool, device=cache.device)
         self.weight_history = torch.zeros(shape, dtype=torch.float32, device=cache.device)
         self.keep_history = torch.zeros(shape, dtype=torch.bool, device=cache.device)
@@ -869,7 +1105,9 @@ class GPUExpertCache:
         self.final_history = torch.full((cache.num_layers, max_rows, top_k), -1, dtype=torch.int32, device=cache.device)
         self.plans = [self._new_plan() for _ in range(2)]
         self.gap_plan = self._new_plan()
-        self.gap_plans = [self.gap_plan] + [self._new_plan() for _ in cache.pool_sizes[1:]]
+        self.gap_plans = [self.gap_plan]
+        if not self.buffered:
+            self.gap_plans.extend(self._new_plan() for _ in cache.pool_sizes[1:])
         self.gap_remaining = torch.zeros(1, dtype=torch.int32, device=cache.device)
         self.prefetch_budget = torch.zeros_like(self.gap_remaining)
         self.gap_budget = torch.zeros_like(self.gap_remaining)
@@ -882,7 +1120,11 @@ class GPUExpertCache:
         self.verify_prefetched = None
         self.verify_inflight = False
         if self.verify_prefetch_enabled:
-            self.verify_plans = [self._new_plan() for _ in range(cache.num_layers)]
+            self.verify_plan_arrays = [torch.empty_like(a) for a in self.layer_plan_arrays]
+            self.verify_plan_counts = torch.zeros_like(self.layer_plan_counts)
+            self.verify_ready = torch.empty_like(self.layer_plan_counts, dtype=torch.int32)
+            self.verify_plans = [(*(a[li] for a in self.verify_plan_arrays), self.verify_plan_counts[li:li + 1])
+                                 for li in range(cache.num_layers)]
             self.verify_prefetched = torch.zeros_like(self.initial)
         self.gap_active = False
         self.gap_planned = False
@@ -945,18 +1187,18 @@ class GPUExpertCache:
 
     @property
     def layer_prefetch_enabled(self):
-        return any(self.layer_quotas) if self.layer_quotas is not None else bool(self.layer_quota)
+        return self.prefetch_cutoff != 0 and (any(self.layer_quotas) if self.layer_quotas is not None else bool(self.layer_quota))
 
     def begin(self, epoch):
         if self.active or getattr(self.cache, "speculative_controller", None) is not None:
             raise RuntimeError("expert cache already has an active speculative owner")
         self.stream.wait_stream(self.copy_stream)
         self.refs.zero_()
+        self.filter_verify_routes = False
         self.pending.zero_()
         self.layer_plan_counts.zero_()
         if self.verify_prefetch_enabled:
-            for plan in self.verify_plans:
-                plan[3].zero_()
+            self.verify_plan_counts.zero_()
             self.verify_prefetched.zero_()
             self.verify_inflight = False
         for plan in self.gap_plans:
@@ -964,10 +1206,16 @@ class GPUExpertCache:
         self.gap_active = False
         self.gap_planned = False
         self.queue.fill_(2147483647)
+        if (self.protected_top_k and self.prefetch) or self.prefix_queue is not None:
+            self._reset_prefix_queue()
         self.history.fill_(-1)
+        if self.hint_history is not self.history:
+            self.hint_history.fill_(-1)
         self.widths.zero_()
         self.final_history.fill_(-1)
         self.initial.copy_(self.cache.slot_for_id >= 0)
+        if self.buffered:
+            self.unused_prefetch.logical_and_(self.initial)
         self.prefetched_device.zero_()
         self.used_device.zero_()
         self.counters.zero_()
@@ -986,29 +1234,80 @@ class GPUExpertCache:
             raise ValueError("invalid GPU speculative phase or loop")
         self.phase, self.loop = phase, loop
         self.cursor.fill_(loop)
+        if phase == "verify" and self.protected_top_k and self.verify_prefetch_enabled:
+            self.queue.copy_(self.prefix_queue)
+            self.filter_verify_routes = True
+
+    def commit_heat(self, counts, width, paths=None):
+        """Count only the Full Verify input rows that reached canonical request state."""
+        if not self.buffered:
+            return
+        rows = [i * width + j for i, count in enumerate(counts) for j in range(count)]
+        if not rows:
+            return
+        device = self.final_history.device
+        selected = torch.tensor(rows, device=device, dtype=torch.long)
+        if paths is not None:
+            selected = selected // width * width + paths.flatten().index_select(0, selected).long()
+        ids = self.final_history.index_select(1, selected).flatten(1)
+        previous = self.heat_history[self.heat_index]
+        self.heat.sub_(previous)
+        previous.zero_().scatter_add_(1, ids.clamp_min(0).long(), (ids >= 0).to(previous.dtype))
+        self.heat.add_(previous)
+        self.heat_index = (self.heat_index + 1) % len(self.heat_history)
+
+    def _buffered_prefetch(self, layer, plan, *, verify, quota, budget):
+        from .speculative_buffered import prefetch_pairs, reserve_prefetch
+
+        c = self.cache
+        e, b = c.num_experts, triton.next_power_of_2(c.num_experts)
+        ready = self.verify_ready if verify else self.prefix_ready
+        ready[layer:layer + 1].zero_()
+        counts = self.verify_plan_counts if verify else self.layer_plan_counts
+        prefetch_pairs[(1,)](c.slot_for_id, c.id_of_slot, c.usage, self.pending, self.refs, self.heat,
+            self.queue if verify else self.prefix_queue, self.layer_offsets, self.layer_sizes,
+            self.pair_owners, self.pair_slots, counts, layer, e, b, e,
+            demand=None if verify else self.demand, budget=budget, QUOTA=quota)
+        reserve_prefetch[(1,)](c.slot_for_id, c.id_of_slot, c.usage, c.step, self.pending,
+            self.layer_offsets, self.pair_owners, self.pair_slots, counts, *plan[:3],
+            self.prefetched_device, self.unused_prefetch, self.counters, layer, e, e, b, 14 if verify else 9)
 
     def _allocate(self, layer, plan, *, prefetch=False, gap=False, quota=0, verify_prefetch=False,
-                  control=None, pool=None, quota_remaining=None, queue=None):
+                  control=None, pool=None, quota_remaining=None, queue=None, demand_rows=0, prefix=False,
+                  current_layer=None):
         c = self.cache
+        if self.buffered:
+            self._buffered_prefetch(layer, plan, verify=verify_prefetch, quota=quota, budget=quota_remaining)
+            return
         pool = c.pool_of_layer[layer] if pool is None else pool
         size = c.pool_sizes[pool]
         kernel = _admit_optimized if self.optimize_admission else _admit
+        demand_reserve = 0
+        if demand_rows and self.phase not in self.hybrid_phases:
+            tile_rows = min(demand_rows, max(1, size // self.top_k))
+            demand_reserve = min(c.num_experts, tile_rows * self.top_k)
         # CPU lookahead uses separate hints instead of persistent window references.
         extra = dict(VERIFY_PREFETCH=verify_prefetch,
-                     CURRENT_LAYER=layer - 1 if verify_prefetch else layer,
-                     verify_prefetched=self.verify_prefetched, cache_conflict=self.cache_conflict,
-                     control=control, REF_ADMISSION=self.retain_routes) if self.optimize_admission else {}
+                     CURRENT_LAYER=layer if current_layer is None else current_layer,
+                     verify_ready=self.verify_ready if verify_prefetch else None, cache_conflict=self.cache_conflict,
+                     control=control, REF_ADMISSION=self.retain_routes,
+                     FILTER_VERIFY_ROUTES=verify_prefetch and self.filter_verify_routes,
+                     PREFETCH_CUTOFF=-1 if self.prefetch_cutoff is None else self.prefetch_cutoff,
+                     DEMAND_RESERVE=demand_reserve, PROTECT=bool(self.protected_top_k)) if self.optimize_admission else {}
+        if prefix:
+            extra.update(prefix_queue=self.prefix_queue, prefix_inflight=self.prefix_inflight)
+        cross_layer = gap or prefix
         kernel[(1,)](c.slot_for_id, c._pool_id_of_slot[pool], c._pool_usage[pool], c.step,
             self.refs, self.pool_pending[pool],
             self.demand, self.queue if queue is None else queue, *plan, self.error, self.counters, self.prefetched_device,
             layer, c.num_experts, size, c.num_experts * c.num_layers,
-            prefetch, quota, gap, triton.next_power_of_2(size),
-            triton.next_power_of_2(c.num_experts * c.num_layers if layer < 0 else c.num_experts),
+            prefetch, quota, cross_layer, triton.next_power_of_2(size),
+            triton.next_power_of_2(c.num_experts * c.num_layers if cross_layer else c.num_experts),
             self.phase == "preverify",
-            num_warps=8 if size >= 2048 else 4, owner_pools=self.owner_pools if gap else None,
+            num_warps=8 if size >= 2048 or prefix else 4, owner_pools=self.owner_pools if cross_layer else None,
             POOL=pool, quota_remaining=quota_remaining, **extra)
 
-    def _copy(self, layer, plan, *, retire=True, kind=None):
+    def _copy(self, layer, plan, *, retire=True, kind=None, physical=False):
         c = self.cache
         pool = c.pool_of_layer[layer]
         owners, slots, src, count = plan
@@ -1016,19 +1315,77 @@ class GPUExpertCache:
         _count_copy_bytes[(1,)](count, self.transfer_bytes, index, self.expert_bytes[layer], self.layer_transfer_bytes[layer])
         if getattr(c, "_copy_fused_ok", False):
             from freetoken.kernel.fast_index_copy import fast_index_copy_multi_jit
-            fast_index_copy_multi_jit(c._copy_dst_ptrs_pool[c.pool_of_layer[layer]], c._copy_src_ptrs[layer],
+            dst = self.bank_ptrs if physical else c._copy_dst_ptrs_pool[pool]
+            fast_index_copy_multi_jit(dst, c._copy_src_ptrs[layer],
                                       c._copy_feat_bytes[c.layer_layout[layer]], slots, src, count)
         else:
-            _copy_global[(8, len(c.banks))](self.src_ptrs, self.pool_dst_ptrs[pool], self.pool_feature_bytes[pool],
+            dst = self.bank_ptrs if physical else self.pool_dst_ptrs[pool]
+            _copy_global[(8, len(c.banks))](self.src_ptrs, dst, self.pool_feature_bytes[pool],
                 owners, slots, count, c.num_experts, len(c.banks), 256)
         if retire:
             _ready[(1,)](self.pool_pending[pool], slots, count, triton.next_power_of_2(self.plan_capacity))
+
+    def queue_gap_routes(self, routes, width, *, update_refs=True, queue=None):
+        c = self.cache
+        size = routes.shape[1] * self.top_k
+        _gap_routes[(c.num_layers,)](routes, self.refs if update_refs else None,
+            self.queue if queue is None else queue, width, size, self.top_k,
+            c.num_layers, c.num_experts, triton.next_power_of_2(size), triton.next_power_of_2(c.num_experts),
+            PREFETCH_TOP_K=self.prefetch_top_k if self.prefetch_top_k < self.top_k else 0,
+            PROTECT_TOP_K=self.protected_top_k, BUFFERED=self.buffered)
+
+    def _reset_prefix_queue(self):
+        if self.prefix_queue is None:
+            self.prefix_queue = torch.empty_like(self.queue)
+            self.prefix_inflight = torch.empty_like(self.initial)
+            self.prefix_ready = torch.empty_like(self.layer_plan_counts, dtype=torch.int32)
+        self.prefix_queue.fill_(2147483647)
+        self.prefix_inflight.zero_()
+        self.prefix_ready.zero_()
+
+    def queue_preverify_prefix(self, routes, width):
+        self._reset_prefix_queue()
+        self.queue_gap_routes(routes, width, update_refs=bool(self.protected_top_k), queue=self.prefix_queue)
+
+    def _copy_across_layers(self, pool, plan, index, *, physical=False):
+        c = self.cache
+        owners, slots, _, count = plan
+        size = self.expert_bytes[c.pool_of_layer.index(pool)]
+        _count_copy_bytes[(1,)](count, self.transfer_bytes, index, size)
+        _count_cross_layer_bytes[(1,)](owners, count, self.layer_transfer_bytes, c.num_experts, size,
+                                      triton.next_power_of_2(self.plan_capacity), index)
+        vectorized = self.optimize_copy and self.vector_copy_aligned
+        kernel = _copy_global_vectorized if vectorized else _copy_global
+        dst = self.bank_ptrs if physical else self.pool_dst_ptrs[pool]
+        kernel[(8, len(c.banks))](self.src_ptrs, dst, self.pool_feature_bytes[pool],
+            owners, slots, count, c.num_experts, len(c.banks), 1024 if vectorized else 256, num_warps=4)
 
     def _plan_gap(self, control=None):
         if self.auto_gap:
             self.gap_remaining.copy_(self.gap_budget)
         else:
             self.gap_remaining.fill_(max(0, self.gap_capacity - 1))
+        if self.buffered:
+            from .speculative_buffered import fair_gap, prefetch_pairs, reserve_prefetch
+
+            c = self.cache
+            e, layers = c.num_experts, c.num_layers
+            b = triton.next_power_of_2(e)
+            prefetch_pairs[(layers,)](c.slot_for_id, c.id_of_slot, c.usage, self.pending, self.refs,
+                self.heat, self.queue, self.layer_offsets, self.layer_sizes, self.pair_owners,
+                self.pair_slots, self.pair_counts, 0, e, b, e, budget=self.gap_remaining,
+                QUOTA=self.gap_capacity - 1, control=control,
+                CUTOFF=-1 if self.prefetch_cutoff is None else self.prefetch_cutoff)
+            fair_gap[(1,)](self.pair_counts, self.gap_starts, self.gap_allowed, self.gap_remaining,
+                self.gap_cursor, self.gap_plan[3], layers, triton.next_power_of_2(layers), e)
+            reserve_prefetch[(layers,)](c.slot_for_id, c.id_of_slot, c.usage, c.step, self.pending,
+                self.layer_offsets, self.pair_owners, self.pair_slots, self.gap_allowed, *self.gap_plan[:3],
+                self.prefetched_device, self.unused_prefetch, self.counters, 0, e, e, b, 10, starts=self.gap_starts)
+            return
+        if len(self.gap_plans) > 1:
+            total = (self.cache.num_layers if self.prefetch_cutoff is None else self.prefetch_cutoff) * self.cache.num_experts
+            _limit_gap_candidates[(1,)](self.queue, self.cache.slot_for_id, self.gap_remaining,
+                                       total, triton.next_power_of_2(total), num_warps=8)
         for pool, plan in enumerate(self.gap_plans):
             self._allocate(-1, plan, prefetch=True, gap=True, quota=self.gap_capacity - 1,
                            control=control, pool=pool, quota_remaining=self.gap_remaining)
@@ -1038,22 +1395,26 @@ class GPUExpertCache:
             return max(0, self.gap_capacity - 1)
         from .bench_profile import prefetch_count
         rates = [p for p in (self.prefetch_rates[0] if self.prefetch_rates else ()) if p is not None]
-        count = (prefetch_count(window_us, max(p[0] for p in rates), max(p[1] for p in rates),
-                                self.gap_capacity - 1) if rates else 0)
+        window = window_us * 0.95 if self.protected_top_k else window_us
+        count = (prefetch_count(window, max(p[0] for p in rates), max(p[1] for p in rates),
+                                self.gap_capacity - 1, round_up=not self.protected_top_k) if rates else 0)
         self.gap_budget.fill_(count)
         return count
 
-    def _layer_budget(self, layer, destination, weights, cpu_ids):
+    def _layer_budget(self, layer, destination, weights, cpu_ids, tail_us=None):
         index = int(self.phase == "verify")
         rates = self.prefetch_rates[index] if self.prefetch_rates is not None else None
         current, target = (rates[layer], rates[destination]) if rates is not None else (None, None)
         if current is None or target is None:
             return self.prefetch_budget.zero_()
         copy, launch = target[:2]
+        last_preverify = self.protected_top_k and index == 0 and layer == self.cache.num_layers - 1
         _prefetch_budget[(1,)](weights, cpu_ids, self.plans[0][3], self.prefetch_budget,
             weights.numel(), self.cache.num_experts, triton.next_power_of_2(weights.numel()),
             triton.next_power_of_2(self.cache.num_experts), copy, launch,
-            current[2], current[3], current[4], current[0], self.cache.num_experts)
+            current[2], current[3], current[4], current[0], self.cache.num_experts,
+            ROUND_UP=index == 0 and not last_preverify, tail_us=tail_us,
+            HEADROOM=0.95 if last_preverify else 1.0)
         return self.prefetch_budget
 
     def join_gap(self):
@@ -1064,33 +1425,44 @@ class GPUExpertCache:
 
     def retire_gap(self):
         for pool, plan in enumerate(self.gap_plans):
-            _ready[(1,)](self.pool_pending[pool], plan[1], plan[3],
+            _ready[(1,)](self.pending if self.buffered else self.pool_pending[pool], plan[1], plan[3],
                           triton.next_power_of_2(self.plan_capacity))
 
-    def retire_layers(self):
+    def retire_layers(self, *, prefix=None):
+        if prefix is None:
+            prefix = bool(self.protected_top_k) and self.prefix_queue is not None
         self.stream.wait_stream(self.copy_stream)
-        _ready_layers[(self.cache.num_layers,)](self.pending, self.layer_plan_arrays[1],
-            self.layer_plan_counts, self.plan_capacity, triton.next_power_of_2(self.plan_capacity),
-            self.layer_offsets)
+        if prefix:
+            self._publish_prefix(self.cache.num_layers, waited=True)
+        else:
+            _ready_layers[(self.cache.num_layers,)](self.pending, self.layer_plan_arrays[1],
+                self.layer_plan_counts, self.plan_capacity, triton.next_power_of_2(self.plan_capacity),
+                self.layer_offsets)
+
+    def _publish_prefix(self, layers, *, waited=False):
+        _publish_verify_prefetch[(layers,)](self.cache.slot_for_id, self.cache.id_of_slot, self.pending,
+            self.prefetched_device, None, *self.layer_plan_arrays[:2], self.layer_plan_counts, self.prefix_ready,
+            self.layer_offsets, self.plan_capacity, triton.next_power_of_2(self.plan_capacity), 0,
+            DRAIN=waited, prefix_inflight=self.prefix_inflight, unused_prefetch=self.unused_prefetch)
 
     def wait_demand(self):
         if self.prefetch and self.demand_fence and self.cross_layer_prefetch and self.phase == "preverify":
             # A device dependency bounds quota overruns without a host round trip.
             self.stream.wait_stream(self.copy_stream)
 
-    def join_verify(self, layer):
-        self.stream.wait_stream(self.copy_stream)
-        plan = self.verify_plans[layer]
-        _retire_verify[(1,)](self.pool_pending[self.cache.pool_of_layer[layer]], plan[1], plan[3],
-                              triton.next_power_of_2(self.plan_capacity))
-        self.verify_inflight = False
+    def _publish_verify(self, layer, layers, *, waited=False):
+        _publish_verify_prefetch[(layers,)](self.cache.slot_for_id, self.cache.id_of_slot, self.pending,
+            self.prefetched_device, self.verify_prefetched, *self.verify_plan_arrays[:2],
+            self.verify_plan_counts, self.verify_ready, self.layer_offsets,
+            self.plan_capacity, triton.next_power_of_2(self.cache.num_experts), layer, DRAIN=waited,
+            unused_prefetch=self.unused_prefetch)
 
     def retire_verify(self):
-        # Complete captured forwards contain every join; interrupted construction or eager work may not.
+        # The capture joins here after the last demand, even if a copy finished too late for its layer.
         if self.verify_prefetch_enabled and self.verify_inflight:
-            for li, quota in enumerate(self.verify_layer_quotas):
-                if quota:
-                    self.join_verify(li)
+            self.stream.wait_stream(self.copy_stream)
+            self._publish_verify(0, self.cache.num_layers, waited=True)
+            self.verify_inflight = False
 
     @property
     def cache_prior_active(self):
@@ -1128,7 +1500,7 @@ class GPUExpertCache:
         )
         return self._moe_spec_mask
 
-    def route(self, layer, hidden, weights, ids):
+    def route(self, layer, hidden, weights, ids, *, moe_spec_logits=None, native_ids=None):
         c, li, rows = self.cache, layer.layer_id, hidden.shape[0]
         pool = c.pool_of_layer[li]
         pending = self.pool_pending[pool]
@@ -1139,7 +1511,7 @@ class GPUExpertCache:
             raise ValueError("GPU speculative route shape mismatch")
         ids, weights = ids.contiguous(), weights.contiguous()
         if self.phase == "verify" and self.verify_prefetch_enabled and self.verify_layer_quotas[li]:
-            self.join_verify(li)
+            self._publish_verify(li, 1)
         # Batch fences replace per-expert host polling and join every captured fork.
         if not self.cross_layer_prefetch:
             self.copy_stream.wait_stream(self.stream)
@@ -1149,6 +1521,21 @@ class GPUExpertCache:
             self.outputs[key] = torch.empty_like(ids), torch.empty_like(weights)
             self.route_masks[key] = torch.empty_like(ids, dtype=torch.bool)
         slots, selected = self.outputs[key]
+        batch = get_active_batch()
+        preverify = self.phase == "preverify"
+        prefix_routes = getattr(batch, "preverify_prefix_routes", None)
+        prefix = (preverify and self.prefetch and self.layer_prefetch_enabled
+                  and (bool(self.protected_top_k) or prefix_routes is not None))
+        if prefix and li > 0 and not self.buffered:
+            self._publish_prefix(li)
+        tail_us = getattr(batch, "preverify_tail_us", None) if li == c.num_layers - 1 and preverify else None
+        request_rows = batch.rows_per_req if getattr(batch, "phase", None) == "verify" else rows
+        prefix_width = 0 if prefix_routes is None else prefix_routes.shape[1] // (rows // request_rows)
+        quota = self.layer_quota if self.layer_quotas is None else self.layer_quotas[li]
+        if moe_spec_logits is not None and self.protected_top_k:
+            from freetoken.kernel.triton.moe_router import fused_topk_softmax
+
+            _, native_ids = fused_topk_softmax(moe_spec_logits, self.top_k, renormalize=False)
         _plan[(1,)](ids, weights, c.slot_for_id, pending, self.refs, self.history, self.ready_history,
             self.widths, self.final_history, self.queue, self.demand, slots, selected, self.cursor,
             self.counters, self.initial, self.prefetched_device, self.used_device,
@@ -1161,10 +1548,16 @@ class GPUExpertCache:
             self.importance, self.preverify_policy.tau, RETAIN_ROUTES=self.retain_routes,
             selected_mask=self.route_masks[key], transfer_bytes=self.transfer_bytes, EXPERT_BYTES=self.expert_bytes[li],
             layer_transfer_bytes=self.layer_transfer_bytes[li],
-            row_mask=getattr(get_active_batch(), "speculative_row_mask", None),
+            row_mask=getattr(batch, "speculative_row_mask", None),
             CACHE_PRIOR=self.preverify_policy.kind == "cache_prior",
             MOE_SPEC_BUDGET=self.moe_spec_budget if self.moe_spec_budget is not None else -1,
-            MOE_SPEC_KEEP_HITS=self.moe_spec_keep_hits)
+            MOE_SPEC_KEEP_HITS=self.moe_spec_keep_hits,
+            ROWS_PER_REQUEST=request_rows,
+            row_positions=getattr(batch, "positions", None) if preverify else None,
+            PREFETCH_TOP_K=self.prefetch_top_k if preverify and self.prefetch_top_k < self.top_k else 0,
+            prefetch_ids=native_ids, PROTECT_TOP_K=self.protected_top_k,
+            hint_history=self.hint_history if self.hint_history is not self.history else None,
+            prefix_routes=prefix_routes, PREFIX_WIDTH=prefix_width, BUFFERED=self.buffered, ROUTER_RANKED=self.router_ranked)
         identity = None
         if self.phase == "preverify" and self.preverify_policy.replacement == "identity":
             # Snapshot the contribution before Hybrid rewrites selected weights or GEMM overwrites hidden.
@@ -1173,9 +1566,10 @@ class GPUExpertCache:
         prior_prefetch = self.layer_quota if self.layer_quotas is None else any(self.layer_quotas[:li])
         if li > 0 and prior_prefetch:
             self.wait_demand()
-        tile_rows = rows if self.phase in self.hybrid_phases else max(1, pool_size // self.top_k)
+        tile_rows = rows if self.buffered or self.phase in self.hybrid_phases else max(1, pool_size // self.top_k)
         if rows <= tile_rows:
-            result = self._route_tile(layer, hidden, ids, slots, selected, self.valid_rows, last=True)
+            result = self._route_tile(layer, hidden, ids, slots, selected, self.valid_rows,
+                                      last=True, demand_rows=rows, prefix=prefix, tail_us=tail_us)
         else:
             result = torch.empty_like(hidden)
             for start in range(0, rows, tile_rows):
@@ -1186,16 +1580,21 @@ class GPUExpertCache:
                     triton.next_power_of_2(c.num_experts))
                 valid = None if self.valid_rows is None else (self.valid_rows - start).clamp(0, end - start)
                 result[start:end].copy_(self._route_tile(layer, hidden[start:end], tile_ids,
-                    slots[start:end], selected[start:end], valid, last=end == rows))
+                    slots[start:end], selected[start:end], valid, last=end == rows, demand_rows=rows,
+                    prefix=prefix, tail_us=tail_us))
         if li == c.num_layers - 1:
             if self.cross_layer_prefetch and self.phase == "preverify" and self.prefetch and self.layer_prefetch_enabled:
-                self.retire_layers()
+                if not getattr(batch, "defer_preverify_prefetch", False):
+                    self.retire_layers(prefix=prefix)
+            elif self.phase == "verify" and self.verify_prefetch_enabled:
+                self.retire_verify()
             elif not self.cross_layer_prefetch:
                 self.stream.wait_stream(self.copy_stream)
         from .preverify_policy import merge_identity
         return merge_identity(result, identity)
 
-    def _route_tile(self, layer, hidden, ids, slots, selected, valid_rows, *, last):
+    def _route_tile(self, layer, hidden, ids, slots, selected, valid_rows, *, last, demand_rows,
+                    prefix=False, tail_us=None):
         c, li, rows = self.cache, layer.layer_id, hidden.shape[0]
         pool = c.pool_of_layer[li]
         pending, pool_size = self.pool_pending[pool], c.pool_sizes[pool]
@@ -1219,6 +1618,7 @@ class GPUExpertCache:
                 triton.next_power_of_2(max(self.max_rows, self.inner_rows) * self.top_k),
                 self.phase == "preverify", valid_rows, cache_conflict=self.cache_conflict,
                 row_mask=getattr(get_active_batch(), "speculative_row_mask", None),
+                error=self.error, PROTECT=bool(self.protected_top_k),
                 num_warps=8 if pool_size >= 2048 else 4)
             if self.profile_hybrid:
                 torch.cuda.nvtx.range_pop()
@@ -1233,33 +1633,64 @@ class GPUExpertCache:
             self._copy(li, self.plans[0])
             if self.profile_hybrid:
                 torch.cuda.nvtx.range_pop()
+        elif self.buffered:
+            from .speculative_buffered import buffered_demand
+
+            buffered_demand[(1,)](c.slot_for_id, c.id_of_slot, c.usage, c.step, self.pending,
+                self.refs, self.heat, self.demand, ids, self.route_masks[li, rows], slots,
+                *self.plans[0], self.prefetched_device, self.unused_prefetch, self.counters, li, c.pool_bases[pool], pool_size,
+                c.num_experts, triton.next_power_of_2(c.num_experts), ids.numel(),
+                triton.next_power_of_2(ids.numel()), self.phase == "preverify",
+                STAT_NAMES.index("buffered_prefetch_first_used_pre" if self.phase == "preverify" else "buffered_prefetch_first_used_full"))
+            self._copy(li, self.plans[0], physical=True, retire=False)
         else:
             self._allocate(li, self.plans[0])
-            self._copy(li, self.plans[0])
             _resolve[(1,)](c.slot_for_id, pending, ids, slots, selected, *self.plans[0][1::2],
-                li, c.num_experts, ids.numel(), triton.next_power_of_2(ids.numel()), valid_rows, self.top_k)
+                li, c.num_experts, ids.numel(), triton.next_power_of_2(ids.numel()), valid_rows, self.top_k,
+                error=self.error if self.phase == "preverify" and self.protected_top_k else None)
+            self._copy(li, self.plans[0])
         quota = self.layer_quotas[li] if self.layer_quotas is not None else self.layer_quota
-        if last and self.phase == "preverify" and self.prefetch and quota:
+        prefetch_layer = self.prefetch_cutoff is None or li < self.prefetch_cutoff or (prefix and not self.buffered)
+        if self.buffered and prefix:
+            batch = get_active_batch()
+            # Online forwards with an empty prefix have no admissible copies.
+            # Offline and margin-tree forwards keep their prefix in device queues.
+            if hasattr(batch, "preverify_prefix_routes") and batch.preverify_prefix_routes is None:
+                prefetch_layer = False
+        if last and self.phase == "preverify" and self.prefetch and quota and prefetch_layer:
             plan = self.layer_plans[li] if self.cross_layer_prefetch else self.plans[1]
-            budget = self._layer_budget(li, li, selected, cpu_ids if hybrid else None) if self.auto_preverify else None
-            self._allocate(li, plan, prefetch=True, quota=quota, quota_remaining=budget)
+            budget = (self._layer_budget(li, li, selected, cpu_ids if hybrid else None, tail_us)
+                      if self.auto_preverify else None)
+            self._allocate(li, plan, prefetch=True, quota=quota, quota_remaining=budget, demand_rows=demand_rows,
+                           prefix=prefix)
             self.copy_stream.wait_stream(self.stream)
             with torch.cuda.stream(self.copy_stream):
-                self._copy(li, plan, retire=not self.cross_layer_prefetch, kind="layer")
-        if last and self.phase == "verify" and self.verify_prefetch_enabled and li + 1 < c.num_layers:
-            quota = self.verify_layer_quotas[li + 1]
+                if prefix:
+                    if self.buffered:
+                        self._copy(li, plan, retire=False, kind="layer")
+                    else:
+                        self._copy_across_layers(pool, plan, 2)
+                    _signal_verify_prefetch[(1,)](self.prefix_ready, plan[3], li)
+                else:
+                    self._copy(li, plan, retire=not self.cross_layer_prefetch, kind="layer")
+        destination = li + self.verify_prefetch_distance
+        if last and self.phase == "verify" and self.verify_prefetch_enabled and destination < c.num_layers:
+            quota = self.verify_layer_quotas[destination]
             if quota:
-                plan = self.verify_plans[li + 1]
+                plan = self.verify_plans[destination]
                 self.verify_inflight = True
-                budget = self._layer_budget(li, li + 1, selected, cpu_ids if hybrid else None) if self.auto_verify else None
-                self._allocate(li + 1, plan, prefetch=True, quota=quota, verify_prefetch=True, quota_remaining=budget)
+                budget = self._layer_budget(li, destination, selected, cpu_ids if hybrid else None) if self.auto_verify else None
+                self._allocate(destination, plan, prefetch=True, quota=quota, verify_prefetch=True,
+                               quota_remaining=budget, demand_rows=demand_rows, current_layer=li)
                 self.copy_stream.wait_stream(self.stream)
                 with torch.cuda.stream(self.copy_stream):
-                    self._copy(li + 1, plan, retire=False, kind="verify")
+                    self._copy(destination, plan, retire=False, kind="verify")
+                    _signal_verify_prefetch[(1,)](self.verify_ready, plan[3], destination)
         if hybrid and self.profile_hybrid:
             torch.cuda.nvtx.range_push("HYBRID/GPU_EXPERT_COMPUTE")
-        result = layer._expert_gemm(c, hidden, selected, slots, views=c.pool_bank_views(li), n=None,
-                                    alphas=c.alphas_for_slots(li), is_prefill=False)
+        views = self.bank_views if self.buffered else c.pool_bank_views(li)
+        alphas = c.alphas_for_slots(li, physical=True) if self.buffered else c.alphas_for_slots(li)
+        result = layer._expert_gemm(c, hidden, selected, slots, views=views, n=None, alphas=alphas, is_prefill=False)
         if hybrid and self.profile_hybrid:
             torch.cuda.nvtx.range_pop()
         if hybrid:
@@ -1281,7 +1712,7 @@ class GPUExpertCache:
         c = self.cache
         _decide[(c.num_layers,)](self.refs, self.history, self.widths, self.queue, consumed,
             loop, c.num_layers, c.num_experts, self.top_k, triton.next_power_of_2(c.num_experts),
-            INNER_ROWS=self.inner_rows)
+            INNER_ROWS=self.inner_rows, REQUEUE=self.prefetch and self.gap_capacity > 1)
 
     def select_tree_path(self, path, count, rows):
         nodes = torch.arange(rows, device=path.device)
@@ -1291,7 +1722,10 @@ class GPUExpertCache:
         permutation = torch.where(rank < rows, rank, rows + nodes).argsort()
         # Preserve every rejected row exactly once: _decide subtracts their
         # reference counts before gap prefetch and the next admission check.
-        for history in (self.history, self.ready_history, self.weight_history, self.keep_history):
+        histories = (self.history, self.ready_history, self.weight_history, self.keep_history)
+        if self.hint_history is not self.history:
+            histories += (self.hint_history,)
+        for history in histories:
             if history.numel() == self.history.numel():
                 view = history.view(self.max_loops, self.cache.num_layers, self.inner_rows, self.top_k)
                 selected = view[self.loop, :, :rows].index_select(1, permutation)
@@ -1308,11 +1742,15 @@ class GPUExpertCache:
                       remaining=0, depth=3, context=None, eos_mask=None):
         c = self.cache
         if inner:
-            _decide[(c.num_layers,)](self.refs, self.history, self.widths, self.queue, commit.input_count,
+            _decide[(c.num_layers,)](self.refs, self.hint_history, self.widths, self.queue, commit.input_count,
                 0 if loop is None else loop, c.num_layers, c.num_experts, self.top_k,
                 triton.next_power_of_2(c.num_experts), self.protected, self.error, True,
                 self.inner_rows, context,
-                mapping=c.slot_for_id if self.optimize_admission or "preverify" in self.hybrid_phases else None)
+                mapping=c.slot_for_id if self.optimize_admission or "preverify" in self.hybrid_phases else None,
+                REQUEUE=self.prefetch and self.gap_capacity > 1,
+                PROTECT_TOP_K=self.protected_top_k,
+                prefix_queue=self.prefix_queue if self.protected_top_k else None,
+                PREFETCH_TOP_K=self.prefetch_top_k, MAX_ROWS=self.max_rows, offset=candidates, BUFFERED=self.buffered)
         _control[(1,)](tokens, commit.input_count, commit.accepted_drafts, commit.terminal,
             self.error, self.protected, self.pending, self.control_device,
             self.candidate_buffer, candidates, candidate_limit, remaining, 0 if loop is None else loop + 1,
@@ -1324,6 +1762,8 @@ class GPUExpertCache:
         if inner and self.optimize_admission and self.prefetch and self.gap_capacity > 1:
             # Pending checks above describe the completed forward, before this new plan.
             self.stream.wait_stream(self.copy_stream)
+            if self.protected_top_k:
+                self.queue.copy_(self.prefix_queue)
             self._plan_gap(self.control_device)
             _gap_control[(1,)](self.cache_conflict, self.control_device)
             self.gap_planned = True
@@ -1338,6 +1778,8 @@ class GPUExpertCache:
         values = self.control_host[:size].tolist()
         self.last_cache_conflict = bool(values[7] >> 32)
         values[7] &= 0xffffffff
+        if values[4] == 3:
+            self.gap_planned = False
         if values[3] == 2:
             raise RuntimeError("pending expert copies at the loop admission boundary")
         if values[3] == 3:
@@ -1354,16 +1796,8 @@ class GPUExpertCache:
                 self._plan_gap()
             self.copy_stream.wait_stream(self.stream)
             with torch.cuda.stream(self.copy_stream):
-                kernel = _copy_global_vectorized if self.optimize_copy and self.vector_copy_aligned else _copy_global
                 for pool, plan in enumerate(self.gap_plans):
-                    layer = self.cache.pool_of_layer.index(pool)
-                    _count_copy_bytes[(1,)](plan[3], self.transfer_bytes, 3, self.expert_bytes[layer])
-                    _count_gap_layer_bytes[(1,)](plan[0], plan[3], self.layer_transfer_bytes,
-                        self.cache.num_experts, self.expert_bytes[layer], triton.next_power_of_2(self.plan_capacity))
-                    kernel[(8, len(self.cache.banks))](self.src_ptrs, self.pool_dst_ptrs[pool],
-                        self.pool_feature_bytes[pool], plan[0], plan[1], plan[3],
-                        self.cache.num_experts, len(self.cache.banks),
-                        1024 if kernel is _copy_global_vectorized else 256, num_warps=4)
+                    self._copy_across_layers(pool, plan, 3, physical=self.buffered)
                     if not self.cross_layer_prefetch:
                         _ready[(1,)](self.pool_pending[pool], plan[1], plan[3],
                                       triton.next_power_of_2(self.plan_capacity))
@@ -1371,9 +1805,13 @@ class GPUExpertCache:
             self.gap_planned = False
         self.queue.fill_(2147483647)
 
-    def check_error(self):
-        if self.error.item():
+    def check_error(self, *, allow_cache_conflict=False):
+        error = self.error.item()
+        if allow_cache_conflict and error == _PREVERIFY_CACHE_CONFLICT.value:
+            return True
+        if error:
             raise NoEvictableSlot("GPU speculative cache cannot fit exact working set with R=0")
+        return False
 
     def capacity(self):
         self.check_error()

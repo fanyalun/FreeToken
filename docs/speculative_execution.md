@@ -1,4 +1,4 @@
-# GPU three-level MTP decoding
+# GPU three-level speculative decoding
 
 This downstream branch ports the GPU three-level runtime onto FreeToken
 `v0.2.2` (`5a73685b1a836f523c692c77b70152c01698ed8e`) and includes the complete
@@ -17,7 +17,86 @@ of three-level decoding.
 
 ## Supported execution scope
 
-### Tree MTP
+### Gemma 4 MTP and Qwen3 MoE EAGLE3
+
+| Target | Two-level draft method | Matching assistant |
+| --- | --- | --- |
+| `google/gemma-4-26B-A4B-it` | `mtp` | [google/gemma-4-26B-A4B-it-assistant](https://huggingface.co/google/gemma-4-26B-A4B-it-assistant) |
+| `Qwen/Qwen3-30B-A3B` | `eagle3` | [AngelSlim/Qwen3-a3B_eagle3](https://huggingface.co/AngelSlim/Qwen3-a3B_eagle3) |
+
+Use the local target and draft directories or their HF IDs. For ordinary two-level
+decoding, choose the matching pair and run
+
+```sh
+ft serve --model "$TARGET" --speculative-algorithm "$METHOD" \
+    --speculative-draft-model-path "$DRAFT" --speculative-num-steps 3
+```
+
+For GPU three-level decoding with either pair, run
+
+```sh
+ft serve --model "$TARGET" --speculative-mode three_level_gpu \
+    --speculative-draft-model-path "$DRAFT" \
+    --moe-strategy offload --moe-cache-scope per-layer-buffered --moe-cache-split equal
+```
+
+The scheduler selects the draft method from the target architecture in three-level
+mode. Gemma's assistant reads the target's last hidden state and its global and
+sliding-window KV. EAGLE3 reads three Qwen decoder outputs and maps the draft
+vocabulary back to target token IDs. Both default to eager chains with TP1.
+Two-level decoding uses the target sampler. Three-level decoding requires BF16,
+page size 1 and greedy requests without penalties. Specify `temperature=0` in
+the request. Pre-Verify keeps the highest-ranked `top_h` experts and any routed
+expert already in the cache. Full Verify uses all native routes. With a buffered
+per-layer cache, Gemma prefetches from retained Pre-Verify rows by default.
+`--speculative-prefetch-top-k 3` uses the first three native router IDs, before
+Gemma applies its learned expert output scales. Copies can overlap the next
+assistant draft, Pre-Verify, and Full Verify. The Qwen3 EAGLE3 assistant has no
+explicit prefetch. Neither assistant needs a token map. Use `ft serve`, `LLM.generate`, or
+`Engine.generate_speculative` on a standalone engine. The standalone method
+uses the same paged scheduler and accepts token IDs, an output limit, EOS IDs,
+and an optional prefill chunk size.
+
+For Gemma MTP with three-level GPU offload, opt in to stage graphs with
+`--speculative-graph full --max-running-requests 1 --attention-backend triton`
+and keep buffered prefetch enabled. Pre-Verify captures a separate first round
+with no prefix to prefetch. Full Verify keeps fixed matrix shapes and masks
+the padded suffix from expert routing. The anchor and every actual draft
+row still use all native routes. One graph runs a complete assistant chain
+over a shared KV snapshot. Prefixes beyond the assistant sliding window,
+shortened chains and ordered-embedding heads use eager drafting.
+The padded assistant attention and changed expert cache contents can alter
+drafts and subsequent greedy output in BF16. Graphs are captured on first
+use and released on pool rebuild. Warm each stage before measuring latency.
+Choose `--speculative-graph eager` to restore the original execution.
+
+The default three-level window (depth 3, four loops, top-h 2) matched native
+greedy AR on all five Gemma requests and all four Qwen requests tested on a
+24 GiB RTX 3090 with BF16 weights and `per-layer-buffered` expert offload.
+Both sets included two concurrent requests sharing a prefix and a later radix
+cache hit. Gemma also generated eight tokens after a 1,088-token prompt,
+beyond its 1,024-token sliding window. In two-level mode and with a shorter
+three-level window (depth 2, two loops), one request per model diverged from
+default AR at its third generated token.
+
+For greedy output comparisons, run an AR control with the same prefill budget,
+cache settings and scheduling. Speculation uses the non-overlapping scheduler.
+Set `FREETOKEN_DISABLE_OVERLAP_SCHEDULING=1` on the AR control to match it.
+MoE prefill double buffering has a separate setting.
+On an RTX 3090, two concurrent Qwen requests with a shared prefix produced
+different third tokens for the second request under overlapped and
+non-overlapped AR. The first decode read different copies of the prefix KV,
+which had been prefilled at different chunk boundaries. The 4-row EAGLE3
+verify matched single-token target logits exactly on identical committed KV
+in this test. A 17-row verify used different BF16 attention and linear
+projection shapes and could select a different token even on identical KV.
+Gemma also showed shape-dependent logits. At widths 4, 7 and 17, changing
+later draft tokens left the earlier logits unchanged. Replaying its attention
+and linear projections with single-token decode shapes reproduced the AR
+logits at those positions. These modes do not guarantee bitwise parity across
+schedules or verify widths.
+
+### Qwen3.5 / Qwen3.6 tree MTP
 
 Both ordinary two-level MTP and the three-level runtime accept
 `speculative_eagle_topk` and `speculative_num_draft_tokens`. Their meaning follows
@@ -298,7 +377,7 @@ capture behavior.
 | Setting | Default or rule |
 | --- | --- |
 | `speculative_depth` | 3 draft tokens per inner proposal; accepted range 1 through 8. |
-| `speculative_preverify_top_h` | 4; fixed top-h keeps ready hits in addition. |
+| `speculative_preverify_top_h` | 1 for native Qwen with `per-layer-buffered`, otherwise 2. Fixed top-h adds ready hits. |
 | `speculative_max_loops` | 4 Draft/Pre-Verify rounds, unless EOS, cancellation or capacity ends the window earlier. |
 | `speculative_skip_last_preverify` | `False`; the last planned round keeps Pre-Verify. `True` explicitly restores the raw Draft tail. |
 | `speculative_submit_tokens` | 0 selects the loop/depth window bound. Depth 3 and four loops allow up to 17 Full Verify rows, including the anchor (16 rows when skipping the last Pre-Verify). |
@@ -353,6 +432,68 @@ MTP and three-level execution; intermediate execution widths are not scanned.
 The CPU probe retains the upstream direct executor timing, so GPU/CPU handshake
 and result merging are not included in its bandwidth estimate.
 
+Native Qwen with `moe_cache_scope="per-layer-buffered"` uses equal private
+pools with `moe_cache_split="equal"` and two shared prefill stages with
+`moe_prefill_overlap=True` and sufficient capacity. Each target forward
+deduplicates mandatory demand across requests. Full Verify runs the complete
+native route. Demand that exceeds private capacity uses the first shared stage
+for that layer's GEMM. Neither staging area holds persistent predictions.
+
+Optional copies use the highest four native router choices of retained
+Pre-Verify input rows. Requests sharing an expert contribute separate references
+to one copy. Within each layer, candidates are ordered by live reference count,
+then by frequency in the previous four committed Full Verify batches, then by
+best router rank and expert ID. Hotness counts committed inputs from all
+requests in each batch, including only the selected path for a tree.
+Private slots are filled first. At capacity the allocator prefers the lowest
+reference count, lowest hotness, then oldest use. A speculative replacement
+requires a strict improvement in reference count or, on a tie, hotness.
+Current demand and in-flight slots are protected. Layers share a gap budget
+round-robin. A two-level MTP request has no Pre-Verify route candidates.
+
+For a native Qwen draft chain with up to three inner rounds, run
+
+```sh
+ft serve --model "$TARGET" --speculative-mode three_level_gpu \
+    --speculative-eagle-topk 1 --speculative-depth 3 --speculative-max-loops 3 \
+    --moe-strategy offload --moe-cache-scope per-layer-buffered --moe-cache-split equal \
+    --speculative-preverify-top-h 1 --speculative-prefetch-top-k 4
+```
+
+For a single-request online Qwen3.5/3.6 MTP chain, the following options can
+be enabled independently. They default to off. Use `--speculative-eagle-topk 1`.
+
+* `--speculative-routed-prefill 384` loads only the distinct experts used by
+  each prefill chunk of at most 384 rows. The GPU copies weights from pinned
+  host memory into a shared stage while the compute stream runs the shared
+  expert. The routed GEMM waits for the copy. Larger chunks, multiple
+  requests, prefill hit D2D and unsupported kernels use ordinary prefill.
+* `--speculative-seed-experts` copies the most frequent prompt experts
+  from each shared stage into private decode slots before reuse. This applies
+  only to the first chunk starting from zero with an empty cache. A warm
+  cache is left intact. The changed hits can affect Pre-Verify and the
+  resulting draft. Both expert options require `per-layer-buffered` offload
+  and prefill overlap.
+* `--speculative-prompt-lookup 10` searches the last 4096 committed text
+  tokens for an earlier match of the final 10 tokens. At a fresh window,
+  the most recent match with at least six following tokens (or the remaining
+  candidate budget if smaller) proposes a continuation directly to Full
+  Verify. Full Verify still determines the accepted prefix, correction and
+  state updates. A miss follows the normal MTP and Pre-Verify path. This
+  is useful when the output repeats part of the prompt, such as a function
+  signature. It does not use other requests or rejected tokens.
+
+With the other GPU cache scopes, Draft chains and trees use the native top-four route for prefetch and cache
+protection. The first Pre-Verify assumes the first two input rows per request
+will be retained, counting the anchor. Later rounds queue the inputs retained by
+earlier Pre-Verify rounds. Each queue serves earlier MoE layers first, then
+earlier inputs in the same layer. The Pre-Verify allocator takes empty slots
+first and then replaces experts outside the protected set. A demand conflict
+discards that round and sends the previous candidate prefix to Full Verify.
+Captured forwards finish their replay before the flush.
+Automatic prefetch runs during Draft, reconciliation and Pre-Verify. An
+explicit Full Verify quota or layer cutoff enables Full Verify lookahead.
+
 Each phase uses its exact maximum-width timing, scaled by its effective expert
 route count. Missing maximum-width measurements disable automatic prefetch for
 that phase instead of extrapolating from another width. Older probes still serve
@@ -360,14 +501,28 @@ Hybrid bandwidth splitting but need recalibration for prefetch.
 
 Each layer computes its prefetch budget on the GPU from the estimated remaining
 GPU/CPU work, demand copies already issued, and the destination expert's copy
-time. Candidate count, cache availability, pending copies and active demand still
-bound admission. Full Verify starts prefetch at the second layer.
+time. Pre-Verify rounds a positive fractional budget up within the backbone.
+The GPU Draft policy rounds down at the last layer and reserves 5% of its
+estimated overlap window. Copies start after the current layer's demand copies
+and can overlap the next layer's demand. When enabled, Full Verify rounds down
+and starts prefetch at the second layer. A Verify layer uses completed
+prefetches immediately and handles still-pending experts through normal demand.
+In-flight copies reserve their own
+slots, and the forward drains remaining copies after the final MoE layer.
 
 Gap prefetch uses two bounded, nonblocking CUDA event pairs to observe normal
 MTP Draft and reconciliation work. It starts with zero budget until an observation
-is available. Online gap copies overlap reconciliation and the next Draft, and
-join before the following target forward; prefill, cancellation and shutdown
-also drain them. These observations are not saved as calibration files.
+is available. The GPU Draft policy budgets whole copies within 95% of the
+estimated gap. Online gap copies overlap
+reconciliation and the next Draft and join before the following target forward.
+Prefill, cancellation and shutdown also drain them. Timing observations stay in
+memory.
+
+With three-level GPU offload, `--speculative-prefetch-cutoff L` restricts
+Pre-Verify and gap prefetch to the first `L` MoE layers. Full Verify starts
+prefetching at the first MoE layer for destinations `max(1, L)` layers ahead.
+It protects predicted shallow slots from prefetch eviction until their layers
+are reached. Omit the option to use the regular prefetch schedule.
 
 Explicit scalar or per-layer quotas take precedence. The corresponding fields
 are `speculative_prefetch_layer_experts`, `speculative_prefetch_layer_quotas`,
@@ -413,7 +568,7 @@ def generate(model_path, prompt_ids, eos_ids):
         gpu_memory_budget_bytes=32 * 2**30,
         speculative_mode="three_level_gpu",
         speculative_depth=3,
-        speculative_preverify_top_h=4,
+        speculative_preverify_top_h=2,
         speculative_max_loops=4,
         speculative_graph="eager",
         speculative_max_input_tokens=4096,

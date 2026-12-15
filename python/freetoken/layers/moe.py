@@ -2,7 +2,7 @@ import os
 from typing import TYPE_CHECKING, Iterator, Tuple
 
 import torch
-from freetoken.core import get_global_ctx
+from freetoken.core import get_active_batch, get_global_ctx
 from freetoken.distributed import DistributedCommunicator, get_tp_info
 from freetoken.moe import is_offload_moe_strategy
 from freetoken.moe.fused import fused_topk
@@ -283,11 +283,25 @@ class OffloadMoELayer(MoELayer):
         cache = self.offload_cache
         assert cache is not None
         speculative = getattr(cache, "speculative_controller", None)
+        if speculative is None and (h := getattr(get_active_batch(), "preverify_top_h", None)) is not None:
+            # Gemma returns routes in router rank order, then applies its learned expert scales.
+            ranked = (topk_ids[:, :h] if router_logits is None else
+                      topk_ids.gather(1, router_logits.gather(1, topk_ids.long()).topk(h).indices))
+            keep = (topk_ids.unsqueeze(-1) == ranked.unsqueeze(1)).any(-1)
+            keep |= cache.slot_for_id[self.layer_id, topk_ids.long()] >= 0
+            topk_weights = topk_weights.masked_fill(~keep, 0)
+            # Ensure/GEMM take valid IDs. Reuse a protected ID for each zero-weight omission.
+            topk_ids = torch.where(keep, topk_ids, ranked[:, :1])
         if speculative is not None:
-            if getattr(speculative, "moe_spec_active", False) and router_logits is None:
-                raise ValueError("MoE-Spec needs the full softmax router logits")
+            if getattr(speculative, "moe_spec_active", False):
+                if router_logits is None:
+                    raise ValueError("MoE-Spec needs the full softmax router logits")
+                return speculative.route(self, hidden_states, topk_weights, topk_ids, moe_spec_logits=router_logits)
             if getattr(speculative, "cache_prior_active", False):
+                native_ids = topk_ids.clone() if getattr(speculative, "protected_top_k", 0) else None
                 speculative.rerank_cache_prior(self, router_logits, topk_weights, topk_ids)
+                if native_ids is not None:
+                    return speculative.route(self, hidden_states, topk_weights, topk_ids, native_ids=native_ids)
             return speculative.route(self, hidden_states, topk_weights, topk_ids)
         if cache.is_cpu_layer(self.layer_id):
             executor = cache.cpu_executor
@@ -302,7 +316,7 @@ class OffloadMoELayer(MoELayer):
             hidden_states,
             topk_weights,
             topk_ids,
-            views=cache.pool_bank_views(self.layer_id),
+            views=cache.decode_bank_views(self.layer_id),
             n=None,
             alphas=cache.alphas_for_slots(self.layer_id),
             is_prefill=False,
@@ -380,6 +394,8 @@ class OffloadMoELayer(MoELayer):
                 alphas=cache.alphas_for_layer(self.layer_id),
                 is_prefill=True,
             )
+            if getattr(get_active_batch(), "seed_experts", False) and cache.buffer_slots:
+                cache.seed_empty_pool(self.layer_id, cache.prompt_frequencies(topk_ids), views)
             cache.release_prefill_layer(self.layer_id)
             return out
         cache.materialize_layer(self.layer_id)

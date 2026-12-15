@@ -147,6 +147,8 @@ class ThreeLevelCoordinator:
         prefetch = (getattr(c, "speculative_prefetch", True), getattr(self.experts, "prefetch", True))
         return (getattr(c, "speculative_verify_prefetch_layer_experts", 0),
                 tuple(getattr(c, "speculative_verify_prefetch_layer_quotas", None) or ()),
+                getattr(c, "speculative_prefetch_cutoff", None),
+                getattr(self.experts, "prefetch_cutoff", None),
                 prefetch if fixed_prefetch else None,
                 getattr(self.experts, "verify_layer_quotas", None),
                 getattr(self.experts, "verify_prefetch_enabled", False),
@@ -264,6 +266,12 @@ class ThreeLevelCoordinator:
                         control = self.experts.read_control(tokens, commit, loop=len(window.loops),
                             candidates=len(window.candidates), candidate_limit=window.candidate_limit,
                             remaining=remaining, depth=engine.config.speculative_mtp_depth)
+                    if control[4] == 3:
+                        cache_conflict = True
+                        flush_reason = "cache_conflict"
+                        private.in_flight = False
+                        private.check()
+                        break
                     count, accepted = control[:2]
                     drained = control[8:]
                     # Invalid forwards must never update private or canonical GDN state.
@@ -286,9 +294,8 @@ class ThreeLevelCoordinator:
                     width = control[5]
                     capacity = dict(protected_experts=control[6], blocked_slots=control[7],
                                     available_slots=self.budget.cache_slots - control[6] - control[7])
-                    stop_reason = (None, "loop_limit", "cache_pressure", "cache_conflict")[control[4]]
-                    cache_conflict |= (stop_reason == "cache_conflict"
-                                       or getattr(self.experts, "last_cache_conflict", False))
+                    stop_reason = (None, "loop_limit", "cache_pressure")[control[4]]
+                    cache_conflict |= getattr(self.experts, "last_cache_conflict", False)
                 else:
                     width = window.next_width(engine.config.speculative_mtp_depth, remaining)
                     capacity = self.experts.ledger.capacity()
@@ -376,6 +383,8 @@ class ThreeLevelCoordinator:
             # Inner rounds can reserve beyond the outer accepted prefix.
             exact.allocated_len = runner._reserved_len
             runner.coordinator.drain(exact, count, reconciled=reconcile, retain_reservation=True)
+            if getattr(self.experts, "buffered", False):
+                self.experts.commit_heat([count], verify_rows)
             collect_stats = not self.compact_control or self.experts.audit
             if getattr(self.experts, "gpu_schedule", False) and collect_stats:
                 self.experts.export_records()

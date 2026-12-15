@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
+from freetoken.core import get_active_batch
 from freetoken.layers import (
     BaseOP,
     LinearColParallelMerged,
@@ -69,6 +70,9 @@ class Qwen3_5MoE(BaseOP):
         )
         self.shared_expert_gate = LinearReplicated(config.hidden_size, 1, has_bias=False)
 
+    def _shared(self, x):
+        return self.shared_expert.forward(x) * torch.sigmoid(self.shared_expert_gate.forward(x))
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
@@ -76,8 +80,26 @@ class Qwen3_5MoE(BaseOP):
         # kernel may write into ``hidden_states`` in place, which would corrupt the
         # shared expert's input (HF also evaluates the shared expert first).
         router_logits = self.gate.forward(hidden_states)
-        shared = self.shared_expert.forward(hidden_states)
-        shared = shared * torch.sigmoid(self.shared_expert_gate.forward(hidden_states))
+        if getattr(get_active_batch(), "routed_prefill", False):
+            from freetoken.moe.fused import fused_topk
+
+            layer = self.experts
+            cache = getattr(layer, "offload_cache", None)
+            if (cache is not None and cache.buffer_slots and cache.prefill_overlap
+                    and cache._copy_fused_ok and cache.prefill_copy_stream is not None
+                    and layer.quant_method.kernel.name == "fused"):
+                weights, ids = fused_topk(hidden_states, router_logits, layer.top_k, layer.renormalize)
+                hits = cache.prompt_frequencies(ids)
+                with cache.stage_routed_experts(layer.layer_id, hits) as views:
+                    shared = self._shared(hidden_states)
+                routed = layer._expert_gemm(
+                    cache, hidden_states, weights, ids, views=views, n=layer.num_experts,
+                    alphas=cache.alphas_for_layer(layer.layer_id), is_prefill=True,
+                )
+                if get_active_batch().seed_experts:
+                    cache.seed_empty_pool(layer.layer_id, hits, views)
+                return (layer._maybe_all_reduce(routed) + shared).view(num_tokens, hidden_dim)
+        shared = self._shared(hidden_states)
         routed = self.experts.forward(hidden_states=hidden_states, router_logits=router_logits)
         return (routed + shared).view(num_tokens, hidden_dim)
 
