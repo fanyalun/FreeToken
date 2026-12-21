@@ -1,5 +1,6 @@
-"""BF16 ready/cold projection overlap and second-buffer reuse for TriSpec."""
+"""BF16 and block-FP8 ready/cold projection overlap and second-buffer reuse for TriSpec."""
 from contextlib import contextmanager
+from functools import partial
 
 import torch
 import triton
@@ -160,7 +161,7 @@ def resident_decode(a, b, out, weights, slots, order, size, N, K,
 
 
 def _grouped(x, w1, w2, weights, slots, activation, weight_input, alpha, limit,
-             plan, gate_ready, down_ready, main, e, pending):
+             plan, gate_ready, down_ready, main, e, pending, *, scales=None):
     m, top = slots.shape
     n = slots.numel()
     gate_dim = w1.shape[1]
@@ -172,7 +173,8 @@ def _grouped(x, w1, w2, weights, slots, activation, weight_input, alpha, limit,
     sizes = torch.empty(2, dtype=torch.int32, device=x.device)
     _order[(1,)](slots, weights, plan[1], plan[3], pending, order, sizes, n,
                  triton.next_power_of_2(n), e, pending.numel(), num_warps=4)
-    gate = torch.zeros((n, gate_dim), dtype=x.dtype, device=x.device)
+    fused = scales is not None and activation == "silu" and not weight_input
+    gate = None if fused else torch.zeros((n, gate_dim), dtype=x.dtype, device=x.device)
     act = torch.empty((n, gate_dim//2), dtype=x.dtype, device=x.device)
     # Do not alias the two projections. Cold activation must not clobber
     # completed resident outputs. Dropped and padded lanes stay exactly zero.
@@ -180,6 +182,13 @@ def _grouped(x, w1, w2, weights, slots, activation, weight_input, alpha, limit,
 
     def project(src, bank, dst, cold, is_down):
         N, K = bank.shape[1:]
+        if scales is not None:
+            from freetoken.kernel.triton.fp8_blockscale_moe import _decode_gemm
+
+            _decode_gemm(src, bank, scales[int(is_down)], dst.view(m, top, -1), weights, slots,
+                         weight_input != is_down, is_down, order=order[cold*n:], size=sizes[cold:],
+                         fuse_silu=fused and not is_down)
+            return
         resident_decode[(n, triton.cdiv(N, 32))](
             src, bank, dst, weights, slots, order[cold*n:], sizes[cold:], N, K,
             top, is_down, weight_input != is_down, 32, 64, num_warps=8)
@@ -187,8 +196,9 @@ def _grouped(x, w1, w2, weights, slots, activation, weight_input, alpha, limit,
     for cold in (0, 1):
         if cold:
             main.wait_event(gate_ready)
-        project(x, w1, gate, cold, False)
-        layers.gated_act_and_mul(activation, gate, act, alpha=alpha, limit=limit)
+        project(x, w1, act if fused else gate, cold, False)
+        if not fused:
+            layers.gated_act_and_mul(activation, gate, act, alpha=alpha, limit=limit)
         if cold:
             main.wait_event(down_ready)
         project(act, w2, down, cold, True)
@@ -335,15 +345,27 @@ class Overlap(RoutedPrefill):
     def __init__(self, ctrl, qwen, *, priority=False):
         cache = ctrl.cache
         e, count = cache.num_experts, cache.num_layers
-        gate, down = ctrl.bank_views
+        schema = tuple(cache.bank_schema)
+        if schema == ("gate_up", "down"):
+            gate, down = ctrl.bank_views
+            valid = gate.dtype == down.dtype == torch.bfloat16
+            self.project = _fused if qwen else _grouped
+        elif qwen and schema == ("gate_up", "gate_up_scale", "down", "down_scale"):
+            gate, gs, down, ds = ctrl.bank_views
+            valid = all(w.dtype == torch.float8_e4m3fn and s.dtype == torch.bfloat16
+                        and w.shape[1] % 128 == w.shape[2] % 128 == 0
+                        and s.shape[:2] == (w.shape[0], w.shape[1] // 128)
+                        and s.shape[2] >= w.shape[2] // 128 for w, s in ((gate, gs), (down, ds)))
+            self.project = partial(_grouped, scales=(gs, ds))
+        else:
+            raise ValueError(f"Unsupported TriSpec expert banks: {schema}")
         if not (cache._copy_fused_ok and cache.decode_target == "gpu" and not ctrl.hybrid_phases
-                and tuple(cache.bank_schema) == ("gate_up", "down")
+                and valid
                 and e == (256 if qwen else 128) and count < e <= count * 8
                 and min(cache.pool_bases) >= 2*e and len(set(ctrl.expert_bytes)) == 1
-                and gate.dtype == down.dtype == torch.bfloat16
                 and gate.shape == (down.shape[0], 2*down.shape[2], down.shape[1])):
-            raise ValueError("Expected two BF16 banks and equal per-layer pools on RTX 3090")
-        self.qwen = qwen
+            raise ValueError("Expected BF16 or Qwen block-FP8 expert banks and buffered GPU pools")
+        self.weights = gate, down
         self.priority = priority
         self.e, self.layers = e, count
         self.bytes = ctrl.expert_bytes[0]
@@ -358,10 +380,12 @@ class Overlap(RoutedPrefill):
         super().__init__(cache)
         self.keep = ctrl._new_plan()
         self.banks = []
+        # Each projection's ready event must cover both the weights and their block scales.
+        width = len(schema) // 2
         for li in range(count):
             feat = cache._copy_feat_bytes[cache.layer_layout[li]]
-            self.banks.append([tuple(t[j:j+1] for t in (ctrl.bank_ptrs, cache._copy_src_ptrs[li], feat))
-                               for j in (0, 1)])
+            self.banks.append([tuple(t[j:j+width] for t in (ctrl.bank_ptrs, cache._copy_src_ptrs[li], feat))
+                               for j in (0, width)])
         # Both prefill policies can overwrite either stage.
         cache.trispec_overflow = self.lookup
 
@@ -398,7 +422,7 @@ class Overlap(RoutedPrefill):
             # reading its plan before allowing a demand to reuse that row.
             ctrl.stream.wait_stream(ctrl.copy_stream)
         self._local_copy(ctrl, li, self.device)
-        if self.qwen:
+        if self.project is _fused:
             _mark[(1,)](self.host[1], self.host[3], self.pending, ctrl.transfer_bytes,
                         ctrl.layer_transfer_bytes[li], int(ctrl.phase == "verify"), self.bytes, e,
                         self.pending.numel(), num_warps=4)
@@ -420,9 +444,8 @@ class Overlap(RoutedPrefill):
         fast_index_copy_multi_jit(ctrl.bank_ptrs, ctrl.bank_ptrs, feat, *plan[1:], blocks_per_bank=32)
 
     def compute(self, ctrl, layer, hidden, weights, slots, events):
-        fn = _fused if self.qwen else _grouped
-        out = fn(hidden, *ctrl.bank_views, weights, slots, layer.activation, layer.apply_router_weight_on_input,
-                 layer.alpha, layer.limit, self.host, *events, ctrl.stream, self.e, self.pending)
+        out = self.project(hidden, *self.weights, weights, slots, layer.activation, layer.apply_router_weight_on_input,
+                           layer.alpha, layer.limit, self.host, *events, ctrl.stream, self.e, self.pending)
         if ctrl.phase == "verify":
             li = layer.layer_id
             self._local_copy(ctrl, li, self.keep)

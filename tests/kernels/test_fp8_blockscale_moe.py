@@ -72,3 +72,29 @@ def test_fp8_block_moe_epilogues_match_the_reference(activation, alpha, limit):
     # W8A8 prefill quantizes the activations per 128-group, so the tolerance is the fp8 activation error
     assert torch.nn.functional.cosine_similarity(prefill.flatten(), ref.flatten(), dim=0) > 0.99
     assert (prefill - ref).abs().max() <= 8e-2 * ref.abs().max() + 1e-3
+
+
+def test_trispec_fp8_mixed_routes_preserve_original_rows():
+    from freetoken.kernel.triton.fp8_blockscale_moe import fused_experts_decode_fp8_blockscale
+    from freetoken.moe.speculative_gpu import copy_plan
+    from freetoken.moe.trispec_overlap import _grouped
+
+    gate, gs, down, ds = _experts()
+    x = torch.randn(M, H, device="cuda", dtype=torch.bfloat16)
+    w, ids = _routing()
+    ids[0] = -1
+    w[1, 0] = 0
+    ref = _reference(x, gate, gs, down, ds, w, ids, "silu", 1.0, float("inf"))
+    # Padding is outside the logical scale grid. Reading it would poison a live route.
+    scales = tuple(torch.nn.functional.pad(s, (0, 6), value=float("nan")) for s in (gs, ds))
+    plan = copy_plan(E, "cuda")
+    plan[1][:2] = torch.tensor([1, 3], device="cuda")
+    plan[3].fill_(2)
+    pending = torch.empty(E, dtype=torch.int8, device="cuda")
+    main = torch.cuda.current_stream()
+    got = _grouped(x, gate, down, w, ids, "silu", False, 1.0, float("inf"), plan,
+                   main.record_event(), main.record_event(), main, E, pending, scales=scales)
+    assert torch.count_nonzero(got[0]) == 0
+    torch.testing.assert_close(got.float(), ref.float(), rtol=0.02, atol=0.01)
+    separate = fused_experts_decode_fp8_blockscale(x, gate, gs, down, ds, w, ids)
+    torch.testing.assert_close(got, separate, rtol=0, atol=0)

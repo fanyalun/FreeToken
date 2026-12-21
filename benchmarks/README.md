@@ -3,8 +3,9 @@
 Run from the repo root with `PYTHONPATH=python:.`, pinned to one GPU
 (`CUDA_VISIBLE_DEVICES=0`). Each script's `--help` / docstring has the details.
 
-**`bench_trispec.py`** runs the [Qwen3.6 and Gemma 4 offline study](../docs/speculative_execution.md#offline-continuous-trispec-with-shared-prefill).
+**`bench_trispec.py`** runs the [Qwen and Gemma 4 offline profiles](../docs/speculative_execution.md#offline-continuous-trispec-with-shared-prefill).
 Preview the main configuration with `python benchmarks/bench_trispec.py --model q36 --dry-run`.
+Select `--model q35_122b_fp8` for Qwen3.5-122B-A10B-FP8 on one 80 GiB GPU with a memory ratio of 0.90.
 Use `--method ar|fixed|adaptive` for the three baselines.
 
 **`bench_decode_moe.py`** — bs=1 decode tok/s of a served MoE model. Spawns `ft serve`

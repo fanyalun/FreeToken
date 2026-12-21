@@ -1,6 +1,6 @@
 # GPU three-level speculative decoding
 
-For the Qwen3.6 and Gemma 4 performance study, use the
+For Qwen3.5-122B-A10B-FP8, Qwen3.6 and Gemma 4 TriSpec, use the
 [offline continuous benchmark](#offline-continuous-trispec-with-shared-prefill).
 The server examples below use separate defaults.
 
@@ -127,9 +127,9 @@ schedules or verify widths.
 
 ### Offline continuous TriSpec with shared prefill
 
-[Profile](../python/freetoken/trispec.py) defines the paper configurations.
+[Profile](../python/freetoken/trispec.py) defines the offline configurations.
 [bench_trispec.py](../benchmarks/bench_trispec.py) runs one method and one queue
-per process. Both models use **absolute prefetch priority at BS1 and BS2**
+per process. All profiles use **absolute prefetch priority at BS1 and BS2**
 and **direct placement at BS4 and BS8**. The configured concurrency selects
 the policy once, before graph capture. An eight-slot queue draining to one
 active request keeps direct placement. Ordinary LLM and server defaults
@@ -145,18 +145,36 @@ export PYTHONPATH=python
 python benchmarks/bench_trispec.py --model q36 --dry-run
 python benchmarks/bench_trispec.py --model q36 --target "$QWEN" \
     --inputs "$QWEN_INPUTS" --output "$OUT/q36-main.json"
+python benchmarks/bench_trispec.py --model q35_122b_fp8 --target "$QWEN_FP8" \
+    --bs 2 --inputs "$QWEN_FP8_INPUTS" --output "$OUT/q35_122b_fp8.json"
 python benchmarks/bench_trispec.py --model g4 --target "$GEMMA" --assistant "$ASSISTANT" \
     --inputs "$GEMMA_INPUTS" --output "$OUT/g4-main.json"
 ```
 
 The default queue is `--task mtbench --bs 8 --limit 64 --max-tokens 256`.
 Use `--limit 16` for every arm of the BS8 ablation, including its control.
-Each queue uses BF16, TP1, greedy decoding, natural EOS, naive paged KV,
-768 positions per slot and a 24 GiB GPU budget. All methods use equally
+Each queue uses BF16 activations, TP1, greedy decoding, natural EOS, naive paged KV
+and 768 positions per slot. All methods use equally
 split per-layer caches, two shared buffers and demand-only routed prefill.
 AR can spend the memory freed by removing the draft on more experts.
 
-| Method | Qwen3.6-35B-A3B | Gemma 4 26B-A4B-it |
+The Qwen3.5-122B-A10B-FP8 profile (`q35_122b_fp8`) sets an 80 GiB GPU
+budget and `memory_ratio=0.90`. The engine takes 90% of the available
+startup memory, subtracts model weights, KV, recurrent state and workspace,
+then uses the balance for experts. The rest of the device budget provides
+runtime headroom. The dry run shows `slots: null` until the model is loaded.
+The result records the actual slots and peak PyTorch allocation and reservation.
+The experts stay in block FP8. Each projection transfers both the weights
+and their BF16 scales before the cold routes begin computing.
+For TriSpec on this profile, the gate/up projection applies SiLU and
+multiplies by the up projection before storing each live route. The
+kernel rounds both inputs to BF16 at the original activation boundary.
+Pre and Full compute the accepted prefix and EOS cutoff on the GPU.
+Pre returns the minimum top-two margin over the accepted prefix and
+the stop decision in the same transfer. The scheduler still commits
+the accepted lengths and selects the next active requests on the host.
+
+| Method | Qwen3.6-35B-A3B and Qwen3.5-122B-A10B-FP8 | Gemma 4 26B-A4B-it |
 | --- | --- | --- |
 | `--method tri` (default) | Native MTP, four drafts per round | Assistant, four drafts per round |
 | `--method ar` | Target only | Target only, omit `--assistant` |
@@ -172,6 +190,8 @@ The JSON records effective depth and rounds separately from constructor
 settings. AR and both two-level baselines retain immediate admission and
 separate prompt execution. All three exclude predictive expert prefetch.
 
+The original 24 GiB Qwen3.6 and Gemma profiles keep these fixed allocations.
+
 | Total expert slots including both buffers | BS1 | BS2 | BS4 | BS8 |
 | --- | ---: | ---: | ---: | ---: |
 | Qwen AR | 2952 | 2960 | 2939 | 2898 |
@@ -182,8 +202,8 @@ separate prompt execution. All three exclude predictive expert prefetch.
 | Gemma two-level and TriSpec | 1396 | 1371 | 1283 | 1053 |
 | Prefill token budget for all methods | 384 | 768 | 1024 | 1536 |
 
-The profile pins the observed slot counts, including cases originally sized
-automatically. Every TriSpec variant keeps the same allocation, overlap
+The 24 GiB profiles pin observed slot counts, including cases originally sized
+automatically. Every TriSpec variant keeps the same allocation policy, overlap
 and overflow reuse. Sparse Pre uses top-1 plus ready hits. Each request
 stops after at most three rounds or when the minimum retained logit margin
 is below 0.50. Full always uses native top-8. Disabling adaptive rounds
@@ -283,7 +303,7 @@ of the survivors start at zero. Deferral can increase the time to first
 token. To change the policy between idle generate calls, set
 `defer_prefill` on the live controls returned by `enable_trispec`.
 
-Both models route each prompt chunk before loading its experts. The default
+All profiles route each prompt chunk before loading its experts. The default
 applies to initial batches, singleton arrivals and multi-request refills,
 independently of the Qwen-only `speculative_routed_prefill` length setting.
 Each layer deduplicates the selected expert IDs. Private hits are copied
@@ -302,8 +322,10 @@ retain prefetch, second-buffer reuse, and ready/cold overlap. On Qwen the
 initial prompt can borrow idle verification scratch. On Gemma the assistant and target share a CUDA Graph pool when
 `speculative_graph="full"`. The generic decode graph runner can stay disabled.
 Ordinary Pre and Full replay complete target forwards. With routed prefill,
-a joint Full replays its decoder one layer at a time, after each prompt
-layer stages its experts. The first and last Full
+Qwen3.5-122B-A10B-FP8 and Gemma replay joint Full one layer at a time,
+after each prompt layer stages its experts. The benchmark counts one
+`joint` replay per complete Full pass. Qwen3.6 BF16 keeps eager joint
+verification. The first and last Full
 graphs include the embedding and the output head respectively. Prompt
 computation and admission remain eager for joint batches. The optional whole-layer
 streaming path uses eager joint verification. Use `speculative_graph="eager"`
@@ -328,7 +350,10 @@ next update to existing requests because they wait for the prompt pass.
 For window diagnostics supply `observe=events.append` to `enable_trispec`.
 For routed prefill, add `routed_prefill_bytes` to the controller's
 `request_metrics()["logical_total_bytes"]` for total logical expert host
-traffic. The latter includes Full-only transfers. `routed_prefill_hits` and
+traffic. The benchmark divides this sum by the number of visible output
+tokens for `expert_h2d_bytes_per_token`, including first tokens. The
+decode counter includes demand loads and speculative prefetch. It excludes
+device copies and PCIe protocol overhead. `routed_prefill_hits` and
 `shared_cache_writes` count device copies. For complete-layer mode, account
 for every prompt layer once at its full payload instead.
 

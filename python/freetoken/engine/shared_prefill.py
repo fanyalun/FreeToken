@@ -112,6 +112,57 @@ class SharedLayer:
         self.ctrl.overlap.shared_layers += 1
 
 
+class QwenJointGraph:
+    """One Full graph per layer for a fixed batch and verification width."""
+
+    def __init__(self, pool):
+        self.pool = pool
+        self.layers = {}
+        self.hits = self.inputs = self.output = None
+
+    def layer(self, layer, pair, model, batch):
+        from freetoken.models.blocks import embed_input_ids
+
+        li = pair.layer.layer_id
+        if self.hits is None:
+            self.hits = torch.empty_like(pair.hits)
+        self.hits.copy_(pair.hits)
+        pair.hits = self.hits
+        if li in self.layers:
+            graph, pair.next_layer, pair.ctrl.verify_inflight = self.layers[li]
+            graph.replay()
+            return
+
+        def run():
+            args = self.inputs if li else (embed_input_ids(model.model.embed_tokens, batch.input_ids, batch), None)
+            hidden, residual = layer.forward(*args)
+            # Both streams must survive prompt work and shared graph pool reuse.
+            if li + 1 == pair.ctrl.cache.num_layers:
+                h, _ = model.model.norm.forward(hidden, residual)
+                tokens = model.lm_head.greedy(h).int()
+                if self.output is None:
+                    self.output = torch.empty_like(tokens), torch.empty_like(h)
+                self.output[0].copy_(tokens)
+                self.output[1].copy_(h)
+            else:
+                if self.inputs is None:
+                    self.inputs = torch.empty_like(hidden), torch.empty_like(residual)
+                self.inputs[0].copy_(hidden)
+                self.inputs[1].copy_(residual)
+
+        # The eager pass advances the live request once. Capture records the
+        # same work and its Python prefetch state for subsequent batches.
+        graph = torch.cuda.CUDAGraph()
+        inflight = pair.ctrl.verify_inflight
+        run()
+        pair.ctrl.verify_inflight = inflight
+        pair.next_layer = None
+        with torch.cuda.graph(graph, stream=pair.ctrl.stream, pool=self.pool):
+            run()
+        self.pool = graph.pool()
+        self.layers[li] = graph, pair.next_layer, pair.ctrl.verify_inflight
+
+
 def paired_forward(engine, ctrl, full, prompt, *, qwen, verify_graph=None):
     from freetoken.models.blocks import embed_input_ids
 
@@ -151,7 +202,9 @@ def paired_forward(engine, ctrl, full, prompt, *, qwen, verify_graph=None):
     outputs = []
     for b, args in zip(batches, state):
         with ctx.forward_batch(b):
-            if qwen:
+            if qwen and b is full and verify_graph is not None:
+                outputs.append(verify_graph.output)
+            elif qwen:
                 h, _ = core.norm.forward(*args)
                 outputs.append((model.lm_head.greedy(h).int(), h))
             else:

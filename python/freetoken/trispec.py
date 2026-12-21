@@ -1,9 +1,10 @@
-"""Reproducible offline continuous batching profiles for a single 24 GiB GPU."""
+"""Reproducible offline continuous batching profiles for a single GPU."""
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 TASKS = ("mtbench", "gsm8k", "humaneval")
+MODELS = ("q36", "q35_122b_fp8", "g4")
 PREFILL = {1: 384, 2: 768, 4: 1024, 8: 1536}
 METHODS = ("tri", "ar", "fixed", "adaptive")
 PREFETCH = ("priority", "direct", "staged", "off")
@@ -34,7 +35,7 @@ class Profile:
     defer_prefill: bool | None = None
 
     def __post_init__(self):
-        if self.model not in _SLOTS or self.task not in TASKS or self.method not in METHODS:
+        if self.model not in MODELS or self.task not in TASKS or self.method not in METHODS:
             raise ValueError("Unknown model, task or method")
         if type(self.bs) is not int or self.bs not in PREFILL:
             raise ValueError("bs must be 1, 2, 4 or 8")
@@ -55,9 +56,9 @@ class Profile:
             return 0
         if self.method == "tri":
             return 4
-        if self.model == "q36" and self.method == "adaptive" and self.task == "mtbench":
+        if self.model != "g4" and self.method == "adaptive" and self.task == "mtbench":
             return 5
-        return _DEPTH[self.model][TASKS.index(self.task)]
+        return _DEPTH["g4" if self.model == "g4" else "q36"][TASKS.index(self.task)]
 
     @property
     def p_min(self):
@@ -69,6 +70,8 @@ class Profile:
 
     @property
     def slots(self):
+        if self.model == "q35_122b_fp8":
+            return None  # Size from the measured baseline and all four expert banks.
         group = self.method
         if group in ("fixed", "adaptive"):
             group = "tri" if self.model == "g4" else "long" if self.depth > 8 else "two"
@@ -76,20 +79,21 @@ class Profile:
 
     def engine_options(self, assistant=None):
         """Constructor settings. Call install before any speculative graph capture."""
-        qwen = self.model == "q36"
+        qwen = self.model != "g4"
+        fp8 = self.model == "q35_122b_fp8"
         tri = self.method == "tri"
         ar = self.method == "ar"
         if bool(assistant) != (not qwen and not ar):
             raise ValueError("Only speculative Gemma 4 requires an assistant path")
         bs = self.bs
         options = dict(
-            moe_strategy="offload", moe_cache_auto=False, moe_cache_size=self.slots,
+            moe_strategy="offload", moe_cache_auto=self.slots is None, moe_cache_size=self.slots or 0,
             moe_cache_scope="per-layer-buffered", moe_cache_split="equal", moe_prefill_overlap=True,
             moe_prefill_hit_d2d=False, moe_cpu_threads=8, moe_collect_stats=True,
-            expert_load="parallel" if qwen else "serial", attention_backend="triton",
+            expert_load="parallel" if self.model == "q36" else "serial", attention_backend="triton",
             cache_type="naive", page_size=1, max_running_req=bs, max_extend_tokens=PREFILL[bs],
             num_token_override=bs * 768, max_seq_len_override=768,
-            memory_ratio=0.96, gpu_memory_budget_bytes=24 * 1024**3,
+            memory_ratio=0.90 if fp8 else 0.96, gpu_memory_budget_bytes=(80 if fp8 else 24) * 1024**3,
             cuda_graph_max_bs=bs if qwen or ar else 0,
             cuda_graph_bs=sorted({1, bs}) if qwen or ar else [],
         )
@@ -122,11 +126,13 @@ class Profile:
         en = llm.engine
         cache = en.moe_offload_cache
         if (en.config.max_running_req != self.bs or cache is None or not cache.prefill_overlap
-                or cache.num_experts != (256 if self.model == "q36" else 128)
+                or cache.num_experts != (128 if self.model == "g4" else 256)
                 or cache.buffer_slots != 2 * cache.num_experts
-                or sum(cache.pool_sizes) + cache.buffer_slots != self.slots
+                or sum(cache.pool_sizes) + cache.buffer_slots != (self.slots or en.config.moe_cache_size)
                 or max(cache.pool_sizes) - min(cache.pool_sizes) > 1):
             raise ValueError("Engine does not match the requested batch and expert cache profile")
+        if self.model == "q35_122b_fp8" and (cache.num_layers != 48 or cache.quant_format != "fp8_block"):
+            raise ValueError("Expected Qwen3.5-122B-A10B with block-FP8 experts")
         llm.prefill_budget = PREFILL[self.bs]
         if self.method == "tri":
             return enable_trispec(llm, share_prefill=self.share_prefill, defer_prefill=self.defer_prefill,

@@ -144,6 +144,7 @@ class _Forward:
     hidden: torch.Tensor | None = None
     graph: object = None
     output: object = None
+    joint_graph: object = None
     route_hints: torch.Tensor | None = None
 
 
@@ -416,7 +417,18 @@ class QwenBatchedOnlineRuntime:
                     experts.queue_preverify_prefix(batch.preverify_prefix_routes, self.width)
                 try:
                     if joint is not None:
-                        from .shared_prefill import paired_forward
+                        from .shared_prefill import QwenJointGraph, paired_forward
+                        if self.runner.use_graph and self.trispec.fp8 and experts.cache.trispec_prefill is not None:
+                            counts = self.runner.graph_replays
+                            if entry.joint_graph is None:
+                                counts = self.runner.graph_captures
+                                entry.joint_graph = QwenJointGraph(self.graph_pool)
+                            result = paired_forward(self.engine, experts, batch, joint, qwen=True,
+                                                    verify_graph=entry.joint_graph)
+                            experts.retire_verify()
+                            self.graph_pool = entry.joint_graph.pool
+                            counts["joint"] = counts.get("joint", 0) + 1
+                            return result
                         return paired_forward(self.engine, experts, batch, joint, qwen=True)
                     if self.trispec is not None and phase == "preverify":
                         with self.engine.ctx.forward_batch(batch):
@@ -571,6 +583,9 @@ class QwenBatchedOnlineRuntime:
         return accept_batched_trees(self.engine, reqs, trees, predictions, hidden, state, starts, limits, eos_ids)
 
     def _accept(self, reqs, inputs, predictions, widths, limits, eos_ids):
+        if self.trispec is not None and self.trispec.fp8:
+            from .trispec import accept_qwen
+            return accept_qwen(reqs, inputs, predictions, widths, limits, eos_ids)[:4]
         bs, width = predictions.shape
         device = predictions.device
         sizes = torch.tensor(widths, dtype=torch.int32, device=device)

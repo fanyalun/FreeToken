@@ -15,6 +15,7 @@ import torch
 import triton
 import triton.language as tl
 
+from freetoken.kernel.triton.activation import _fast_ex2
 from freetoken.kernel.triton.e4m3_compat import e4m3_kernel_view, e4m3_native_cx, e4m3_u8_to_f32
 
 _TL = {torch.bfloat16: tl.bfloat16, torch.float16: tl.float16, torch.float32: tl.float32}
@@ -36,20 +37,37 @@ def _decode_fp8_moe_kernel(
     BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,  # BLOCK_K == 128 (one weight scale block)
     TOP_K: tl.constexpr, A_ROW_IS_ROUTE: tl.constexpr, MUL_ROUTED_WEIGHT: tl.constexpr,
     compute_type: tl.constexpr, EVEN_K: tl.constexpr,
+    order=None, size=None, FUSE_SILU: tl.constexpr = False,
 ):
     route_id = tl.program_id(0)
+    if order is not None:
+        # TriSpec launches one subset at a time, but both write the original route rows.
+        if route_id >= tl.load(size):
+            return
+        route_id = tl.load(order + route_id)
     n_block = tl.program_id(1)
     token_id = route_id // TOP_K
     route_k = route_id - token_id * TOP_K
-    offs_n = n_block * BLOCK_N + tl.arange(0, BLOCK_N)
-    n_mask = offs_n < N
+    lane = tl.arange(0, BLOCK_N)
+    if FUSE_SILU:
+        # Pair gate and up columns without changing the checkpoint layout.
+        col = n_block * (BLOCK_N // 2) + lane // 2
+        offs_n = col + (lane % 2) * (N // 2)
+        n_mask = col < N // 2
+        out_n = n_block * (BLOCK_N // 2) + tl.arange(0, BLOCK_N // 2)
+        out_mask = out_n < N // 2
+    else:
+        offs_n = n_block * BLOCK_N + lane
+        n_mask = offs_n < N
+        out_n = offs_n
+        out_mask = n_mask
     sn = offs_n // 128  # weight-scale N-block per output row
 
     slot = tl.load(topk_ids_ptr + token_id * stride_tidm + route_k * stride_tidk).to(tl.int64)
-    c_ptrs = c_ptr + token_id * stride_cm + route_k * stride_ck + offs_n * stride_cn
+    c_ptrs = c_ptr + token_id * stride_cm + route_k * stride_ck + out_n * stride_cn
     if slot < 0:
         # Both GEMMs must clear inactive routes before activation/reduction, including graph replay.
-        tl.store(c_ptrs, 0, mask=(route_id < total_routes) & n_mask)
+        tl.store(c_ptrs, 0, mask=(route_id < total_routes) & out_mask)
         return
     a_row = route_id if A_ROW_IS_ROUTE else token_id
     a_base = a_ptr + a_row * stride_am
@@ -81,10 +99,17 @@ def _decode_fp8_moe_kernel(
 
     if MUL_ROUTED_WEIGHT:
         acc *= tl.load(topk_weights_ptr + token_id * stride_twm + route_k * stride_twk)
-    tl.store(c_ptrs, acc.to(compute_type), mask=(route_id < total_routes) & n_mask)
+    if FUSE_SILU:
+        # Keep the rounding boundary of the separate activation kernel.
+        gate, up = tl.split(tl.reshape(acc.to(compute_type).to(tl.float32), (BLOCK_N // 2, 2)))
+        value = gate / (1.0 + _fast_ex2(-gate * 1.4426950408889634)) * up
+    else:
+        value = acc
+    tl.store(c_ptrs, value.to(compute_type), mask=(route_id < total_routes) & out_mask)
 
 
-def _decode_gemm(a, w, s, c, topk_weights, topk_ids, mul_routed_weight, a_row_is_route):
+def _decode_gemm(a, w, s, c, topk_weights, topk_ids, mul_routed_weight, a_row_is_route,
+                 *, order=None, size=None, fuse_silu=False):
     M, top_k = topk_ids.shape
     N = w.shape[1]
     total_routes = M * top_k
@@ -101,7 +126,8 @@ def _decode_gemm(a, w, s, c, topk_weights, topk_ids, mul_routed_weight, a_row_is
         topk_weights.stride(0), topk_weights.stride(1), topk_ids.stride(0), topk_ids.stride(1),
         BLOCK_N=BLOCK_N, BLOCK_K=128, TOP_K=top_k,
         A_ROW_IS_ROUTE=a_row_is_route, MUL_ROUTED_WEIGHT=mul_routed_weight,
-        compute_type=_TL.get(c.dtype, tl.bfloat16), EVEN_K=w.shape[2] % 128 == 0, num_warps=4,
+        compute_type=_TL.get(c.dtype, tl.bfloat16), EVEN_K=w.shape[2] % 128 == 0,
+        order=order, size=size, FUSE_SILU=fuse_silu, num_warps=4,
     )
 
 

@@ -248,6 +248,31 @@ def test_greedy_prefix_match_exact():
 
 
 @cuda
+def test_qwen_trispec_stops_only_on_committed_rows():
+    from types import SimpleNamespace
+    from freetoken.engine.trispec import accept_qwen
+
+    reqs = [SimpleNamespace(sampling_params=SimpleNamespace(ignore_eos=i == 1)) for i in range(5)]
+    states = [SimpleNamespace(loop_count=2 if i == 3 else 0) for i in range(5)]
+    ids = torch.tensor([[0, 3, 7, 2], [0, 3, 1, 2], [0, 3, 7, 2], [0, 3, 1, 2], [0, 3, 1, 2]],
+                       dtype=torch.int32, device="cuda")
+    pred = torch.tensor([[3, 1, 2, 6, 9, 9]] * 5, dtype=torch.int32, device="cuda")[:, :4]
+    pred[0, 1] = 7
+    margins = torch.tensor([[1., .5, .1, 0., 0.]] * 5, device="cuda")
+    # The third row rejects before the low margin. The last row has only one live position.
+    result = accept_qwen(reqs, ids, pred, [4, 4, 4, 2, 1], [8, 8, 8, 8, 1], (7, 6),
+                         states=states, margins=margins, stride=5, threshold=.5)
+    tokens, counts, matches, stops, gaps = result
+    assert tokens == [[3, 7], [3, 1, 2, 6], [3, 1], [3, 1], [3]]
+    assert counts == [2, 4, 2, 2, 1]
+    assert matches == [3, 3, 1, 1, 0]
+    assert stops == [True, True, False, True, True]
+    assert gaps == [.5, 0., .5, .5, 1.]
+    assert accept_qwen(reqs, ids, pred, [4, 4, 4, 2, 1], [8, 8, 8, 8, 1], (6,))[3] == [
+        True, False, False, False, True]
+
+
+@cuda
 def test_each_verify_row_counts_the_drafts_before_it_as_committed():
     """Row j penalizes the committed counts plus drafts d1..dj, frequency per occurrence and presence once per token; the counts stay as they were."""
     from freetoken.engine.sample import BatchSamplingArgs

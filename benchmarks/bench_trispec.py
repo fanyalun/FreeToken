@@ -9,12 +9,12 @@ from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import patch
 
-from freetoken.trispec import METHODS, PREFETCH, PREFILL, TASKS, Profile
+from freetoken.trispec import METHODS, MODELS, PREFETCH, PREFILL, TASKS, Profile
 
 
 def arguments():
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    p.add_argument("--model", choices=("q36", "g4"), required=True)
+    p.add_argument("--model", choices=MODELS, required=True)
     p.add_argument("--target", type=Path)
     p.add_argument("--assistant", type=Path, help="Gemma 4 assistant for speculative methods")
     p.add_argument("--inputs", type=Path, help="JSON mapping task names to arrays of prompt token IDs")
@@ -70,7 +70,7 @@ def target_replays(runtime):
         return {}
     runner = runtime.runner
     if hasattr(runtime, "coordinator"):
-        return {key: runner.graph_replays.get(key, 0) for key in ("preverify", "verify")}
+        return {key: runner.graph_replays.get(key, 0) for key in ("preverify", "verify", "joint")}
     counts = dict(preverify=0, verify=0, joint=0)
     for key, graph in runner._gemma_graphs.items():
         stage = "joint" if key[-1] == "joint" else "verify" if key[0] else "preverify"
@@ -167,6 +167,8 @@ def measure(llm, profile, prompts, max_tokens):
             compiled.clear()
             captures.clear()
             initial = target_replays(llm.online_spec)
+            runner = getattr(llm.online_spec, "runner", None)
+            before = dict(getattr(runner, "graph_replays", {}))
             outputs, wall = generate(prompts, SamplingParams(max_tokens=max_tokens))
             if not compiled and not captures:
                 break
@@ -187,14 +189,16 @@ def measure(llm, profile, prompts, max_tokens):
         joint = sum(w.get("shared", False) for w in windows)
         expected = dict(preverify=sum(max(w.get("rounds", [0])) for w in windows),
                         verify=len(windows) - joint)
-        if profile.model == "g4":
-            expected["joint"] = joint
+        expected["joint"] = joint if profile.model in ("g4", "q35_122b_fp8") else 0
         if replays != expected:
             raise RuntimeError(f"Target graph replays {replays} differ from scheduled calls {expected}")
     total = sum(map(len, tokens))
     after_first = sum(max(0, len(row) - 1) for row in tokens)
+    stage_replays = {k: n - before.get(k, 0) for k, n in getattr(runner, "graph_replays", {}).items()}
+    expert_bytes = counts["logical_total_bytes"] + counts["routed_prefill_bytes"]
     return dict(tokens=tokens, stats=[timings[i] for i in range(len(prompts))],
                 windows=windows, metrics=counts, target_replays=replays, excluded=excluded, wall_seconds=wall,
+                stage_replays=stage_replays, expert_h2d_bytes_per_token=expert_bytes / total,
                 tokens_per_second=total / wall, visible_tokens=total,
                 tpot_ms=sum(t["predicted_ms"] for t in timings.values()) / after_first if after_first else None)
 
@@ -233,7 +237,14 @@ def main():
     try:
         with torch.inference_mode(), torch.cuda.stream(llm.engine.stream):
             meta["gpu"] = torch.cuda.get_device_name()
+            cache = llm.engine.moe_offload_cache
+            meta.update(slots=cache.cache_size, expert_format=cache.quant_format)
+            plan = llm.engine.baseline_sd_memory_plan
+            if plan is not None:
+                meta["memory_plan"] = plan.as_dict()
             result = measure(llm, profile, prompts, args.max_tokens)
+            meta.update(peak_allocated_bytes=torch.cuda.max_memory_allocated(),
+                        peak_reserved_bytes=torch.cuda.max_memory_reserved())
         with args.output.open("x") as file:
             json.dump(dict(meta=meta, inputs=prompts, **result), file)
         print(args.output, result["visible_tokens"], "tokens", result["tokens_per_second"], "tok/s")

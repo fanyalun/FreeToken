@@ -1,4 +1,4 @@
-"""Opt-in, single-GPU BF16 TriSpec for FreeToken's offline continuous scheduler."""
+"""Opt-in single-GPU TriSpec with BF16 activations for the offline continuous scheduler."""
 from __future__ import annotations
 
 import math
@@ -6,6 +6,9 @@ from dataclasses import dataclass, replace
 from typing import Callable, TYPE_CHECKING
 
 import torch
+import triton
+import triton.language as tl
+
 from freetoken.trispec import PREFETCH, default_prefetch
 
 if TYPE_CHECKING:
@@ -19,6 +22,10 @@ class TriSpec:
     margin: float
     observe: Callable[[dict], None] | None = None
     defer_prefill: bool = True
+
+    @property
+    def fp8(self):
+        return self.experts.cache.quant_format == "fp8_block"
 
     def window(self, reqs, loops, counts, prefill):
         if self.observe is not None:
@@ -69,7 +76,7 @@ def enable_trispec(llm, *, share_prefill=True, routed_prefill=True, defer_prefil
         if (rt.runner.tree or rt.coordinator.margin_tree or cfg.speculative_preverify_token_map
                 or rt.width != 16 or rt.coordinator.inner_width != 5 or rt.pool is None
                 or rt.forwards or rt.runner.reference_ar):
-            raise ValueError("Expected a fresh Qwen3.6 linear MTP chain with 16 target rows")
+            raise ValueError("Expected a fresh Qwen linear MTP chain with 16 target rows")
         ctrl = rt.coordinator.experts
     else:
         ctrl = rt.runner.experts
@@ -160,6 +167,51 @@ def enable_baseline(llm, *, depth, p_min=None, observe=None):
     return ctrl
 
 
+@triton.jit
+def _accept_rows(inputs, pred, meta, margins, out, width, input_stride, pred_stride, margin_stride,
+                 threshold, EOS: tl.constexpr, BLOCK: tl.constexpr):
+    i = tl.program_id(0)
+    j = tl.arange(0, BLOCK)
+    size = tl.load(meta + i * 4)
+    limit = tl.load(meta + i * 4 + 1)
+    ignored = tl.load(meta + i * 4 + 2)
+    p = tl.load(pred + i * pred_stride + j, j < size, 0)
+    draft = tl.load(inputs + i * input_stride + j + 1, j + 1 < size, 0)
+    first = tl.min(tl.where((j + 1 < size) & (p != draft), j + 1, size), 0)
+    count = tl.minimum(first, limit)
+    eos = tl.full((BLOCK,), False, tl.int1)
+    for k in tl.static_range(len(EOS)):
+        eos = eos | (p == EOS[k])
+    end = tl.min(tl.where(eos & (ignored == 0) & (j < count), j + 1, width + 1), 0)
+    count = tl.minimum(count, end)
+    stop = (end <= count) | (count >= limit)
+    dst = out + i * (width + 4)
+    if margins is not None:
+        gap = tl.min(tl.load(margins + i * margin_stride + j, j < count, float("inf")), 0)
+        stop = stop | (gap < threshold) | (tl.load(meta + i * 4 + 3) != 0)
+        tl.store(dst + width + 3, gap.to(tl.int32, bitcast=True))
+    tl.store(dst + j, p, j < width)
+    tl.store(dst + width, count)
+    tl.store(dst + width + 1, first - 1)
+    tl.store(dst + width + 2, stop.to(tl.int32))
+
+
+def accept_qwen(reqs, inputs, pred, widths, limits, eos, *, states=None, margins=None, stride=0, threshold=0.):
+    # Padded graph rows may have a larger stride than the live proposal.
+    bs, width = pred.shape
+    meta = [(w, limit, req.sampling_params.ignore_eos, states is not None and states[i].loop_count >= 2)
+            for i, (req, w, limit) in enumerate(zip(reqs, widths, limits))]
+    params = torch.tensor(meta, dtype=torch.int32, pin_memory=True).to(pred.device, non_blocking=True)
+    out = torch.empty((bs, width + 4), device=pred.device, dtype=torch.int32)
+    _accept_rows[(bs,)](inputs, pred, params, margins, out, width, inputs.stride(0), pred.stride(0),
+                        stride, threshold, tuple(sorted(eos)), 16, num_warps=1)
+    host = out.cpu()
+    gaps = host[:, -1].view(torch.float32).tolist() if margins is not None else None
+    rows = host[:, :-1].tolist()
+    return ([r[:r[-3]] for r in rows], [r[-3] for r in rows], [r[-2] for r in rows],
+            [bool(r[-1]) for r in rows], gaps)
+
+
 def advance_qwen(rt, scheduler, reqs):
     """Advance one round and return published rows and the admitted prompt batch."""
     prefill = None
@@ -185,18 +237,27 @@ def advance_qwen(rt, scheduler, reqs):
         # Graph results must survive the private commit/reconciliation replays.
         if rows[0].loop_count < 2:
             pred, hidden = pred.clone(), hidden.clone()
-        tokens, counts, matches, _ = rt._accept(active, ids, pred, widths, widths, eos)
-        rt._commit(active, counts, True)
         stride = rt.forward_widths["preverify"]
-        gaps = rt.margins[:len(rows)*stride].view(len(rows), stride).tolist()
+        if rt.trispec.fp8:
+            limits = [s.window.candidate_limit - s.window.candidate_count for s in rows]
+            tokens, counts, matches, stops, gaps = accept_qwen(
+                active, ids, pred, widths, limits, eos, states=rows, margins=rt.margins,
+                stride=stride, threshold=rt.trispec.margin)
+        else:
+            tokens, counts, matches, _ = rt._accept(active, ids, pred, widths, widths, eos)
+        rt._commit(active, counts, True)
+        if not rt.trispec.fp8:
+            values = rt.margins[:len(rows)*stride].view(len(rows), stride).tolist()
+            gaps = [min(row[:n]) for row, n in zip(values, counts)]
         keep = []
         for i, (r, s, n) in enumerate(zip(active, rows, counts)):
             offset = len(s.window.candidates)
             s.routes[:, offset:offset+n].copy_(ctrl.hint_history[0, :, i*stride:i*stride+n])
-            gap = min(gaps[i][:n])
+            gap = gaps[i]
             s.window.append(tokens[i], dict(drafted=widths[i]-1, accepted=matches[i], margin=gap))
             s.provisional.target_valid_len += n
-            s.window.stopped = (gap < rt.trispec.margin or s.loop_count >= 3 or
+            s.window.stopped = stops[i] if rt.trispec.fp8 else (
+                                gap < rt.trispec.margin or s.loop_count >= 3 or
                                 (not r.sampling_params.ignore_eos and tokens[i][-1] in eos) or
                                 not s.window.next_width(4, remaining[r.uid]))
             if not s.window.stopped:
