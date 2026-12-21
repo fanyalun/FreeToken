@@ -25,7 +25,10 @@ def arguments():
     p.add_argument("--method", choices=METHODS, default="tri")
     p.add_argument("--limit", type=int, default=64, help="First N prompts from the task")
     p.add_argument("--max-tokens", type=int, default=256)
-    p.add_argument("--prefetch", choices=PREFETCH, help="TriSpec defaults to priority at BS1/2, direct at BS4/8")
+    p.add_argument("--prefetch", choices=PREFETCH, help="TriSpec prefetch placement or off")
+    p.add_argument("--gpu-budget-gib", type=int, choices=(40, 80), help="122B FP8 GPU budget before the 0.90 ratio")
+    p.add_argument("--prefetch-limits", type=int, nargs=4, metavar=("TOP_K", "PRE", "FULL", "GAP_CAPACITY"),
+                   help="122B FP8 TriSpec override. Gap can load at most capacity minus one experts.")
     p.add_argument("--adaptive-rounds", action=argparse.BooleanOptionalAction)
     p.add_argument("--share-prefill", action=argparse.BooleanOptionalAction)
     p.add_argument("--defer-prefill", action=argparse.BooleanOptionalAction)
@@ -36,7 +39,9 @@ def arguments():
         p.error("running requires --target, --inputs and --output")
     try:
         profile = Profile(args.model, args.task, args.bs, args.method, args.prefetch,
-                          args.adaptive_rounds, args.share_prefill, args.defer_prefill)
+                          args.adaptive_rounds, args.share_prefill, args.defer_prefill,
+                          gpu_budget_gib=args.gpu_budget_gib,
+                          prefetch_limits=tuple(args.prefetch_limits) if args.prefetch_limits else None)
         assistant = args.assistant
         if args.dry_run and profile.model == "g4" and profile.method != "ar" and not assistant:
             assistant = "<assistant>"
@@ -184,6 +189,11 @@ def measure(llm, profile, prompts, max_tokens):
     if set(timings) != set(range(len(prompts))) or any(len(row) > max_tokens for row in tokens):
         raise RuntimeError("Incomplete request accounting")
     counts = metrics(cache, ctrl, profile, windows)
+    if profile.method == "tri":
+        counts["effective_prefetch"] = dict(enabled=ctrl.prefetch, top_k=ctrl.prefetch_top_k,
+                                            pre=ctrl.layer_quota, full=ctrl.verify_layer_quotas,
+                                            gap_capacity=ctrl.gap_capacity, staged=ctrl.staged_prefetch,
+                                            priority=ctrl.overlap.priority)
     replays = {k: v - initial[k] for k, v in target_replays(llm.online_spec).items()}
     if ctrl is not None:
         joint = sum(w.get("shared", False) for w in windows)
@@ -196,9 +206,16 @@ def measure(llm, profile, prompts, max_tokens):
     after_first = sum(max(0, len(row) - 1) for row in tokens)
     stage_replays = {k: n - before.get(k, 0) for k, n in getattr(runner, "graph_replays", {}).items()}
     expert_bytes = counts["logical_total_bytes"] + counts["routed_prefill_bytes"]
+    prefetch_bytes = sum(counts.get(k + "_prefetch_loads_bytes", 0) for k in ("layer", "gap", "verify"))
+    demand_bytes = counts["logical_total_bytes"] - prefetch_bytes
+    if ctrl is not None and demand_bytes != counts["preverify_demand_loads_bytes"] + counts["verify_demand_loads_bytes"]:
+        raise RuntimeError("Expert demand and prefetch transfers do not sum to decode IO")
     return dict(tokens=tokens, stats=[timings[i] for i in range(len(prompts))],
                 windows=windows, metrics=counts, target_replays=replays, excluded=excluded, wall_seconds=wall,
                 stage_replays=stage_replays, expert_h2d_bytes_per_token=expert_bytes / total,
+                decode_demand_bytes_per_token=demand_bytes / total,
+                prefetch_bytes_per_token=prefetch_bytes / total,
+                prefill_bytes_per_token=counts["routed_prefill_bytes"] / total,
                 tokens_per_second=total / wall, visible_tokens=total,
                 tpot_ms=sum(t["predicted_ms"] for t in timings.values()) / after_first if after_first else None)
 

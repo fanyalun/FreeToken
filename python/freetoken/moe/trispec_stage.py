@@ -24,7 +24,7 @@ def _choose(mapping, lookup, refs, heat, queue, li, E: tl.constexpr,
     candidate = (old < 0) & (private < 0) & (votes > 0) & (rank < 8)
     if demand is not None:
         candidate &= tl.load(demand + i) == 0
-    # Four windows of heat, each with at most 128 rows. Rank and ID
+    # Four windows of heat, each with at most 256 rows. Rank and ID
     # break ties between candidates.
     value = votes * 4096 + h
     score = (value * 8 + (7 - tl.minimum(rank, 7))) * E + E - 1 - i
@@ -81,10 +81,16 @@ def _emit(lookup, owners, slots, ids, stats, diag, li, pos, eid, row, drop,
 @triton.jit
 def layer_plan(mapping, lookup, refs, heat, queue, owners, slots, ids, count,
                stats, diag, li, E: tl.constexpr, L: tl.constexpr, PHASE: tl.constexpr,
-               demand=None, PRIORITY: tl.constexpr = False):
-    eid, row, drop, take = _choose(mapping, lookup, refs, heat, queue, li, E, L, demand, PRIORITY)
-    _emit(lookup, owners, slots, ids, stats, diag, li, 0, eid, row, drop, take, E, L, PHASE)
-    tl.store(count, take.to(tl.int32))
+               demand=None, PRIORITY: tl.constexpr = False, LIMIT: tl.constexpr = 1):
+    n = 0
+    for i in tl.static_range(LIMIT):
+        if i > 0:
+            # Each selection must see the preceding reservation and eviction.
+            tl.debug_barrier()
+        eid, row, drop, take = _choose(mapping, lookup, refs, heat, queue, li, E, L, demand, PRIORITY)
+        _emit(lookup, owners, slots, ids, stats, diag, li, n, eid, row, drop, take, E, L, PHASE)
+        n += take.to(tl.int32)
+    tl.store(count, n)
 
 
 @triton.jit
@@ -117,10 +123,12 @@ def gap_plan(lookup, proposals, cursor, owners, slots, ids, count, stats, diag,
 
 def plan_layer(ctrl, li, plan, verify):
     o = ctrl.overlap
+    quota = ctrl.verify_layer_quotas[li] if verify else ctrl.layer_quota
+    capacity = (li + 1) * o.e // o.layers - li * o.e // o.layers
     layer_plan[(1,)](ctrl.cache.slot_for_id, o.lookup, ctrl.refs, ctrl.heat,
                      ctrl.queue if verify else ctrl.prefix_queue,
                      *plan, ctrl.counters, o.diag, li, o.e, o.layers, 3 if verify else 1,
-                     None if verify else ctrl.demand, o.priority, num_warps=1)
+                     None if verify else ctrl.demand, o.priority, min(quota, capacity), num_warps=1)
 
 
 def plan_gap(ctrl):

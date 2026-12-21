@@ -129,8 +129,8 @@ schedules or verify widths.
 
 [Profile](../python/freetoken/trispec.py) defines the offline configurations.
 [bench_trispec.py](../benchmarks/bench_trispec.py) runs one method and one queue
-per process. All profiles use **absolute prefetch priority at BS1 and BS2**
-and **direct placement at BS4 and BS8**. The configured concurrency selects
+per process. The default is **absolute prefetch priority at BS1 and BS2**
+and **direct placement at BS4, BS8 and BS16**. The configured concurrency selects
 the policy once, before graph capture. An eight-slot queue draining to one
 active request keeps direct placement. Ordinary LLM and server defaults
 are unchanged.
@@ -159,7 +159,9 @@ split per-layer caches, two shared buffers and demand-only routed prefill.
 AR can spend the memory freed by removing the draft on more experts.
 
 The Qwen3.5-122B-A10B-FP8 profile (`q35_122b_fp8`) sets an 80 GiB GPU
-budget and `memory_ratio=0.90`. The engine takes 90% of the available
+budget and `memory_ratio=0.90`. Use `--gpu-budget-gib 40` to change the
+budget before applying that ratio. Only this profile supports BS16, with
+a 3072-token prefill budget. The engine takes 90% of the available
 startup memory, subtracts model weights, KV, recurrent state and workspace,
 then uses the balance for experts. The rest of the device budget provides
 runtime headroom. The dry run shows `slots: null` until the model is loaded.
@@ -232,7 +234,7 @@ allocates a controller even for X, then `Profile.install` disables Pre,
 gap and Full predictions before capture. Use the resolved `profile` field
 to identify the active policy.
 
-Qwen uses four route hints and Gemma uses three. The limits are one per Pre
+The original Qwen profile uses four route hints and Gemma uses three. The limits are one per Pre
 layer with a prefix, eight across the gap (capacity nine), and one for the
 next ordinary Full layer.
 
@@ -248,6 +250,55 @@ next ordinary Full layer.
   sparse Pre visibility and generated tokens. Joint Full can also prefetch.
   To reproduce the previous all-direct table, force `--prefetch direct` at
   every batch size. Keep the earlier BS1/2 measurements labeled separately.
+
+#### 122B FP8 prefetch calibration
+
+For the 80 GiB A100 PCIe profile, BS2 and BS4 use two Pre predictions per
+eligible layer. The other configurations keep one. Set `--prefetch-limits 4 1 1 9`
+to reproduce the original Qwen quotas. The Full router still uses all eight experts.
+
+Set aside a calibration JSON with the same three task keys as the benchmark
+and no prompts in common with the evaluation set. Keep the GPU, NUMA node,
+memory budget, concurrency and checkpoint fixed for each comparison.
+
+```bash
+export PYTHONPATH=python
+export CUDA_VISIBLE_DEVICES=0
+export TMPDIR="$OUT/tmp"
+mkdir -p "$TMPDIR"
+python benchmarks/calibrate_trispec.py --target "$QWEN_FP8" \
+    --inputs "$CALIBRATION_INPUTS" --bs 8 --gpu-budget-gib 80 \
+    --output-dir "$OUT/calibration"
+```
+
+The script interleaves tasks in dataset order because TriSpec uses the same
+depth for all three. For BS1 through BS8, the first three prompts per task
+screen candidates at 64 output tokens and the next four confirm at 96.
+BS16 uses six prompts per task for each phase so the queue can fill all slots.
+Each candidate runs in a fresh benchmark process. Use `--resume` only for the
+same machine, environment, code, checkpoint and prompts.
+
+The search covers placement, top-k and Pre, Full and gap quotas. It measures
+`off` as a control. A candidate can increase logical expert bytes per token
+by at most 2% and reduce outer acceptance by at most two percentage points
+relative to the original policy. The fastest eligible alternative and the
+original run in both orders on the confirmation set. Promotion requires
+both wins, at least 2% higher pooled throughput and the same IO and acceptance
+checks. Direct placement may change generated tokens. Check outputs and
+measure the selected policy on held-out prompts.
+
+The selection JSON contains an `arguments` list for `bench_trispec.py`.
+For example, `--prefetch direct --prefetch-limits 4 1 2 9` selects four
+route hints, one prediction per eligible Pre layer, two for the next Full
+layer and a gap capacity of nine (up to eight copies). Staging is also
+bounded by the layer's share of the second buffer. `metrics.effective_prefetch`
+reports live controller settings after installation.
+
+For each method, `decode_demand_bytes_per_token`, `prefetch_bytes_per_token`
+and `prefill_bytes_per_token` sum to `expert_h2d_bytes_per_token`. All four
+use visible output tokens including the first token. Add the prefill and
+decode demand fields for all demand traffic. The raw byte counters include
+repeated loads and exclude device copies and PCIe protocol overhead.
 
 The runner resets expert state between queues, warms up, discards attempts
 with new Triton compilations or CUDA Graph captures, then checks routed

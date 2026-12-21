@@ -964,6 +964,19 @@ def test_staged_prefetch_competes_with_overflow_without_publishing_private_hits(
     assert archive[1, 5].item() == -1 and diag[1].item() == 0
     assert diag[phase + 1].item() == 1
 
+    # A prediction left by an earlier round owns row 12. A multi-copy plan
+    # must reserve distinct remaining rows without publishing private hits.
+    archive[1].fill_(-1)
+    archive[1, 4] = 12 + 2 * e
+    heat.zero_()
+    ranks[1, 4:] = torch.arange(4, device="cuda")
+    layer_plan[(1,)](mapping, archive, votes, heat, ranks, *plan, stats, diag, 1, e, 2, phase,
+                     PRIORITY=priority, LIMIT=4, num_warps=1)
+    assert plan[3].item() == 3 and plan[2][:3].tolist() == [5, 6, 7]
+    assert plan[1][:3].tolist() == [13, 14, 15]
+    assert (archive[1, 4:] % (2 * e)).tolist() == [12, 13, 14, 15]
+    assert mapping.eq(-1).all()
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_buffered_gap_rotates_and_redistributes_unused_quota():

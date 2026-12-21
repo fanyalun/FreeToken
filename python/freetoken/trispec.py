@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 TASKS = ("mtbench", "gsm8k", "humaneval")
 MODELS = ("q36", "q35_122b_fp8", "g4")
-PREFILL = {1: 384, 2: 768, 4: 1024, 8: 1536}
+PREFILL = {1: 384, 2: 768, 4: 1024, 8: 1536, 16: 3072}
 METHODS = ("tri", "ar", "fixed", "adaptive")
 PREFETCH = ("priority", "direct", "staged", "off")
 
@@ -33,13 +33,27 @@ class Profile:
     adaptive_rounds: bool | None = None
     share_prefill: bool | None = None
     defer_prefill: bool | None = None
+    gpu_budget_gib: int | None = None
+    prefetch_limits: tuple[int, int, int, int] | None = None
 
     def __post_init__(self):
         if self.model not in MODELS or self.task not in TASKS or self.method not in METHODS:
             raise ValueError("Unknown model, task or method")
-        if type(self.bs) is not int or self.bs not in PREFILL:
-            raise ValueError("bs must be 1, 2, 4 or 8")
+        if type(self.bs) is not int or self.bs not in PREFILL or (self.bs == 16 and self.model != "q35_122b_fp8"):
+            raise ValueError("Expected BS 1, 2, 4, 8 or (122B FP8 only) 16")
         tri = self.method == "tri"
+        fp8 = self.model == "q35_122b_fp8"
+        if self.gpu_budget_gib is not None and (
+            not fp8 or type(self.gpu_budget_gib) is not int or self.gpu_budget_gib not in (40, 80)
+        ):
+            raise ValueError("Only the 122B FP8 profile supports 40 or 80 GiB overrides")
+        if self.prefetch_limits is not None:
+            if not (tri and fp8) or self.prefetch == "off":
+                raise ValueError("Prefetch limits require 122B FP8 TriSpec with prefetch enabled")
+            top, pre, full, gap = self.prefetch_limits
+            if not (all(type(n) is int for n in self.prefetch_limits) and
+                    1 <= top <= 4 and 0 <= pre <= 4 and 1 <= full <= 8 and 1 <= gap <= 49):
+                raise ValueError("Expected top-k 1..4, Pre 0..4, Full 1..8, gap capacity 1..49")
         if self.prefetch is not None and self.prefetch not in PREFETCH:
             raise ValueError("Unknown prefetch policy")
         for name in ("adaptive_rounds", "share_prefill", "defer_prefill", "prefetch"):
@@ -93,7 +107,8 @@ class Profile:
             expert_load="parallel" if self.model == "q36" else "serial", attention_backend="triton",
             cache_type="naive", page_size=1, max_running_req=bs, max_extend_tokens=PREFILL[bs],
             num_token_override=bs * 768, max_seq_len_override=768,
-            memory_ratio=0.90 if fp8 else 0.96, gpu_memory_budget_bytes=(80 if fp8 else 24) * 1024**3,
+            memory_ratio=0.90 if fp8 else 0.96,
+            gpu_memory_budget_bytes=(self.gpu_budget_gib or (80 if fp8 else 24)) * 1024**3,
             cuda_graph_max_bs=bs if qwen or ar else 0,
             cuda_graph_bs=sorted({1, bs}) if qwen or ar else [],
         )
@@ -114,9 +129,12 @@ class Profile:
         else:
             options.update(speculative_draft_model_path=str(assistant))
         if tri:
-            options.update(speculative_prefetch_top_k=4 if qwen else 3,
-                           speculative_prefetch_layer_experts=1, speculative_prefetch_gap_capacity=9,
-                           speculative_verify_prefetch_layer_experts=1)
+            # Only use calibrated quotas with the placement policy measured at this concurrency.
+            calibrated = fp8 and self.prefetch == default_prefetch(bs) and self.gpu_budget_gib != 40
+            pre = 2 if calibrated and bs in (2, 4) else 1
+            top, pre, full, gap = self.prefetch_limits or (4 if qwen else 3, pre, 1, 9)
+            options.update(speculative_prefetch_top_k=top, speculative_prefetch_layer_experts=pre,
+                           speculative_prefetch_gap_capacity=gap, speculative_verify_prefetch_layer_experts=full)
         return options
 
     def install(self, llm, observe=None):

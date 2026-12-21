@@ -65,8 +65,8 @@ def enable_trispec(llm, *, share_prefill=True, routed_prefill=True, defer_prefil
             cfg.speculative_depth == 4 and cfg.speculative_max_loops == 3 and
             not cfg.speculative_skip_last_preverify and cfg.speculative_preverify_top_h == 1 and
             en.dtype == torch.bfloat16 and cfg.tp_info.size == 1 and cfg.page_size == 1 and
-            cfg.attention_backend == "triton" and cfg.max_running_req <= 8 and
-            cfg.model_config.num_experts_per_tok == 8 and cache is not None and
+            cfg.attention_backend == "triton" and cfg.model_config.num_experts_per_tok == 8 and cache is not None and
+            (cfg.max_running_req <= 8 or (qwen and cfg.max_running_req == 16 and cache.quant_format == "fp8_block")) and
             cache.prefill_overlap and cache.buffer_slots == 2 * cache.num_experts and
             not cache.prefill_hit_d2d and not cache.cpu_layer_ids and not cache._unpinned_layers):
         raise ValueError("Expected the offline TP1 BF16 D4 x 3, top-1 + ready, double-buffered profile")
@@ -88,12 +88,14 @@ def enable_trispec(llm, *, share_prefill=True, routed_prefill=True, defer_prefil
     if ctrl.active or ctrl.graphs:
         raise RuntimeError("Install before the first speculative forward")
     staged = prefetch in ("priority", "staged")
-    if staged and (
-        ctrl.layer_quota != 1 or ctrl.layer_quotas is not None or ctrl.gap_capacity != 9
-        or ctrl.verify_layer_quotas[1:] != (1,) * (cache.num_layers - 1)
-        or ctrl.prefetch_cutoff is not None
-    ):
-        raise ValueError("Staged prefetch requires fixed 1/8/1 quotas (gap capacity 9) without a cutoff")
+    if staged:
+        full = ctrl.verify_layer_quotas[1:]
+        valid = ctrl.layer_quota == 1 and ctrl.gap_capacity == 9 and all(q == 1 for q in full)
+        if qwen and cache.quant_format == "fp8_block":
+            valid = (0 <= ctrl.layer_quota <= 4 and 1 <= ctrl.gap_capacity <= cache.num_layers + 1
+                     and all(1 <= q <= 8 for q in full) and not ctrl.auto_gap)
+        if not valid or ctrl.layer_quotas is not None or ctrl.prefetch_cutoff is not None:
+            raise ValueError("Unsupported staged prefetch quotas or cutoff")
     with torch.cuda.stream(en.stream):
         if ctrl.copy_stream == en.stream:
             ctrl.copy_stream = torch.cuda.Stream(device=en.device)

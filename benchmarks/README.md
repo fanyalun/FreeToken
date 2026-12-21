@@ -6,7 +6,12 @@ Run from the repo root with `PYTHONPATH=python:.`, pinned to one GPU
 **`bench_trispec.py`** runs the [Qwen and Gemma 4 offline profiles](../docs/speculative_execution.md#offline-continuous-trispec-with-shared-prefill).
 Preview the main configuration with `python benchmarks/bench_trispec.py --model q36 --dry-run`.
 Select `--model q35_122b_fp8` for Qwen3.5-122B-A10B-FP8 on one 80 GiB GPU with a memory ratio of 0.90.
+This profile also supports `--gpu-budget-gib 40` and `--bs 16`.
 Use `--method ar|fixed|adaptive` for the three baselines.
+
+**`calibrate_trispec.py`** compares prefetch policies and quotas on separate screening
+and confirmation prompts. See [122B FP8 prefetch calibration](../docs/speculative_execution.md#122b-fp8-prefetch-calibration)
+for the input format, selection criteria and a reproduction command.
 
 **`bench_decode_moe.py`** — bs=1 decode tok/s of a served MoE model. Spawns `ft serve`
 per backend and times token arrivals over streamed `/v1/chat/completions`, so numbers
