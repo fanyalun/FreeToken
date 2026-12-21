@@ -1,0 +1,134 @@
+"""Reproducible offline continuous batching profiles for a single 24 GiB GPU."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+TASKS = ("mtbench", "gsm8k", "humaneval")
+PREFILL = {1: 384, 2: 768, 4: 1024, 8: 1536}
+METHODS = ("tri", "ar", "fixed", "adaptive")
+PREFETCH = ("priority", "direct", "staged", "off")
+
+
+def default_prefetch(max_running_req):
+    """Resolve once at setup. A shrinking batch must reuse the same graphs."""
+    return "priority" if max_running_req in (1, 2) else "direct"
+
+# Total physical slots including both prompt buffers, in BS 1/2/4/8 order.
+_SLOTS = {
+    "q36": {"tri": (2552, 2669, 2611, 2496), "ar": (2952, 2960, 2939, 2898),
+            "two": (2552, 2676, 2625, 2524), "long": (2552, 2661, 2596, 2465)},
+    "g4": {"tri": (1396, 1371, 1283, 1053), "ar": (1467, 1422, 1337, 1115)},
+}
+_DEPTH = {"q36": (2, 5, 12), "g4": (3, 6, 7)}
+
+
+@dataclass(frozen=True)
+class Profile:
+    model: str
+    task: str = "mtbench"
+    bs: int = 8
+    method: str = "tri"
+    prefetch: str | None = None
+    adaptive_rounds: bool | None = None
+    share_prefill: bool | None = None
+    defer_prefill: bool | None = None
+
+    def __post_init__(self):
+        if self.model not in _SLOTS or self.task not in TASKS or self.method not in METHODS:
+            raise ValueError("Unknown model, task or method")
+        if type(self.bs) is not int or self.bs not in PREFILL:
+            raise ValueError("bs must be 1, 2, 4 or 8")
+        tri = self.method == "tri"
+        if self.prefetch is not None and self.prefetch not in PREFETCH:
+            raise ValueError("Unknown prefetch policy")
+        for name in ("adaptive_rounds", "share_prefill", "defer_prefill", "prefetch"):
+            value = getattr(self, name)
+            default = (default_prefetch(self.bs) if tri else "off") if name == "prefetch" else tri
+            if value is None:
+                object.__setattr__(self, name, default)
+            elif type(value) is not type(default) or (not tri and value != default):
+                raise ValueError(f"Invalid {name} for {self.method}")
+
+    @property
+    def depth(self):
+        if self.method == "ar":
+            return 0
+        if self.method == "tri":
+            return 4
+        if self.model == "q36" and self.method == "adaptive" and self.task == "mtbench":
+            return 5
+        return _DEPTH[self.model][TASKS.index(self.task)]
+
+    @property
+    def p_min(self):
+        return 0.60 if self.method == "adaptive" else None
+
+    @property
+    def margin(self):
+        return 0.50 if self.adaptive_rounds else 0.0
+
+    @property
+    def slots(self):
+        group = self.method
+        if group in ("fixed", "adaptive"):
+            group = "tri" if self.model == "g4" else "long" if self.depth > 8 else "two"
+        return _SLOTS[self.model][group][tuple(PREFILL).index(self.bs)]
+
+    def engine_options(self, assistant=None):
+        """Constructor settings. Call install before any speculative graph capture."""
+        qwen = self.model == "q36"
+        tri = self.method == "tri"
+        ar = self.method == "ar"
+        if bool(assistant) != (not qwen and not ar):
+            raise ValueError("Only speculative Gemma 4 requires an assistant path")
+        bs = self.bs
+        options = dict(
+            moe_strategy="offload", moe_cache_auto=False, moe_cache_size=self.slots,
+            moe_cache_scope="per-layer-buffered", moe_cache_split="equal", moe_prefill_overlap=True,
+            moe_prefill_hit_d2d=False, moe_cpu_threads=8, moe_collect_stats=True,
+            expert_load="parallel" if qwen else "serial", attention_backend="triton",
+            cache_type="naive", page_size=1, max_running_req=bs, max_extend_tokens=PREFILL[bs],
+            num_token_override=bs * 768, max_seq_len_override=768,
+            memory_ratio=0.96, gpu_memory_budget_bytes=24 * 1024**3,
+            cuda_graph_max_bs=bs if qwen or ar else 0,
+            cuda_graph_bs=sorted({1, bs}) if qwen or ar else [],
+        )
+        if ar:
+            return options
+        # F and M share the original scratch allocation. HumanEval needs 13
+        # rows on Qwen, beyond the constructor's single-round depth limit.
+        reserve = max(5, self.depth) if qwen and not tri else self.depth
+        options.update(
+            speculative_mode="three_level_gpu", speculative_graph="full", speculative_eagle_topk=1,
+            speculative_depth=min(reserve, 8), speculative_max_loops=3 if tri or reserve > 8 else 1,
+            speculative_skip_last_preverify=not tri, speculative_preverify_top_h=1,
+            speculative_prefetch=tri, speculative_routed_prefill=0,
+        )
+        if qwen:
+            options.update(speculative_max_input_tokens=450, speculative_max_output_tokens=256,
+                           speculative_seed_experts=True, speculative_prompt_lookup=0)
+        else:
+            options.update(speculative_draft_model_path=str(assistant))
+        if tri:
+            options.update(speculative_prefetch_top_k=4 if qwen else 3,
+                           speculative_prefetch_layer_experts=1, speculative_prefetch_gap_capacity=9,
+                           speculative_verify_prefetch_layer_experts=1)
+        return options
+
+    def install(self, llm, observe=None):
+        """Apply the execution policy once per fresh LLM, returning its live expert controller."""
+        from freetoken.engine.trispec import enable_baseline, enable_trispec
+
+        en = llm.engine
+        cache = en.moe_offload_cache
+        if (en.config.max_running_req != self.bs or cache is None or not cache.prefill_overlap
+                or cache.num_experts != (256 if self.model == "q36" else 128)
+                or cache.buffer_slots != 2 * cache.num_experts
+                or sum(cache.pool_sizes) + cache.buffer_slots != self.slots
+                or max(cache.pool_sizes) - min(cache.pool_sizes) > 1):
+            raise ValueError("Engine does not match the requested batch and expert cache profile")
+        llm.prefill_budget = PREFILL[self.bs]
+        if self.method == "tri":
+            return enable_trispec(llm, share_prefill=self.share_prefill, defer_prefill=self.defer_prefill,
+                                  prefetch=self.prefetch, margin=self.margin, observe=observe).experts
+        return enable_baseline(llm, depth=self.depth, p_min=self.p_min, observe=observe)

@@ -383,6 +383,8 @@ class ThreeLevelCoordinator:
             # Inner rounds can reserve beyond the outer accepted prefix.
             exact.allocated_len = runner._reserved_len
             runner.coordinator.drain(exact, count, reconciled=reconcile, retain_reservation=True)
+            if getattr(self.experts, "buffered", False):
+                self.experts.commit_heat([count], verify_rows)
             collect_stats = not self.compact_control or self.experts.audit
             if getattr(self.experts, "gpu_schedule", False) and collect_stats:
                 self.experts.export_records()

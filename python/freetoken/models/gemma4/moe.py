@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
+from freetoken.core import get_active_batch
 from freetoken.kernel.triton.gemma4_fused import gemma_dual_rmsnorm_residual_scalar
 from freetoken.layers import BaseOP, GemmaRMSNorm, LinearReplicated, make_moe_layer
 from freetoken.models.blocks import GatedMLP
@@ -60,13 +61,21 @@ class Gemma4MLP(BaseOP):
 
     def forward(self, pre_ff: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         residual = x
-        shared = self.shared_mlp.forward(pre_ff)
-
-        topk_weights, topk_ids = self.router.forward(x)
-        routed_in = self.pre_feedforward_layernorm_2.forward(x)
-        # routed_forward may mutate the ids in place (offload decode slot remap);
-        # keep the router's output intact.
-        routed = self.experts.routed_forward(routed_in, topk_weights, topk_ids.clone())
+        cache = getattr(self.experts, "offload_cache", None)
+        prompt = getattr(cache, "trispec_prefill", None)
+        if prompt is not None and get_active_batch().is_prefill:
+            topk_weights, topk_ids = self.router.forward(x)
+            hits = cache.prompt_frequencies(topk_ids)
+            with prompt.stage_prompt(cache, self.experts.layer_id, hits) as views:
+                shared = self.shared_mlp.forward(pre_ff)
+                routed_in = self.pre_feedforward_layernorm_2.forward(x)
+            routed = self.experts.staged_prefill(routed_in, topk_weights, topk_ids, hits, views)
+        else:
+            shared = self.shared_mlp.forward(pre_ff)
+            topk_weights, topk_ids = self.router.forward(x)
+            routed_in = self.pre_feedforward_layernorm_2.forward(x)
+            # Offload decode may remap ids in place. Preserve the router's output.
+            routed = self.experts.routed_forward(routed_in, topk_weights, topk_ids.clone())
 
         return gemma_dual_rmsnorm_residual_scalar(
             shared,

@@ -95,10 +95,17 @@ class Gemma4ForCausalLM(BaseLLMModel):
 
     def forward(self) -> torch.Tensor:
         output = self.model.forward(get_global_ctx().batch.input_ids)
+        return self.project(output)
+
+    def project(self, output: torch.Tensor) -> torch.Tensor:
         logits = self.lm_head.forward(output)
         if self._final_logit_softcapping is not None:
             cap = self._final_logit_softcapping
-            logits = torch.tanh(logits / cap) * cap
+            if get_global_ctx().batch.phase == "verify":
+                # Reuse the fresh output matrix rather than keeping three vocabulary slabs.
+                logits.div_(cap).tanh_().mul_(cap)
+            else:
+                logits = torch.tanh(logits / cap) * cap
         return logits
 
 

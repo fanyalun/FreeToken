@@ -192,3 +192,26 @@ def test_finish_retains_prompt_window_under_pressure():
     cm.check_integrity()
     probe = _req(prompt_len + 1, 1)  # prompt + the next turn's first divergent token
     assert cm.match_req(probe).cuda_handle.cached_len == prompt_len
+
+
+@pytest.mark.parametrize("accepted", [0, 2, 4])
+def test_verify_rollback_returns_only_the_rejected_swa_slots(accepted):
+    cm = _mgr(1)
+    req = _req(5, 10)
+    req.cache_handle = cm.match_req(req).cuda_handle
+    cm.lock(req.cache_handle)
+    cm.allocate_paged([req])
+    req.complete_one()
+    before = cm.swa_pool.swa_available_size()
+    req.widen_pending(4)
+    cm.allocate_paged([req])
+    full_slots = cm.page_table[req.table_idx, :req.device_len].long().clone()
+    mapping = cm.swa_pool.full_to_swa_index_mapping
+    original = mapping[full_slots].clone()
+    drop = req.device_len
+    req.commit_pending(1+accepted)
+    with cm.lazy_free_region():
+        cm.rollback_tail(req, req.cached_len, drop)
+    assert cm.swa_pool.swa_available_size() == before - 1 - accepted
+    assert torch.equal(mapping[full_slots[:req.cached_len]], original[:req.cached_len])
+    assert not mapping[full_slots[req.cached_len:]].any()

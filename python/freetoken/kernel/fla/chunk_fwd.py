@@ -344,6 +344,7 @@ def chunk_gated_delta_rule_fwd_intra(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
+    workspace=None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     r"""
     GDN intra-chunk forward: fused kkt + solve_tril + recompute_w_u.
@@ -405,6 +406,7 @@ def chunk_gated_delta_rule_fwd_intra(
 
     # Step 2: recompute_w_u
     w, u = recompute_w_u_fwd(
+        workspace=workspace,
         k=k,
         v=v,
         beta=beta,

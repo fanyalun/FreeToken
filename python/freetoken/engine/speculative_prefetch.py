@@ -3,7 +3,8 @@ from __future__ import annotations
 
 def uses_accepted_prefix(config):
     return (getattr(config, "speculative_mode", None) == "three_level_gpu"
-            and getattr(config, "speculative_tree_strategy", "draft") == "draft")
+            and (getattr(config, "speculative_tree_strategy", "draft") == "draft"
+                 or getattr(config, "moe_cache_scope", None) == "per-layer-buffered"))
 
 
 def prepare_prefetch(config):

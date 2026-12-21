@@ -191,7 +191,8 @@ def test_preverify_tree_draft_extends_retained_leaves_and_relocates_mtp_kv():
     table = torch.arange(64, dtype=torch.int32).reshape(2, 32).flip(1).contiguous()
     req = Req(torch.zeros(3, dtype=torch.int32), 0, 2, 20, 0, None, None)
     engine = SimpleNamespace(device=device, ctx=Context(page_size=1), page_table=table, kv_cache=kv,
-        config=SimpleNamespace(speculative_num_draft_tokens=8, speculative_depth=2, speculative_reference_math=False),
+        config=SimpleNamespace(speculative_num_draft_tokens=8, speculative_depth=2, speculative_reference_math=False,
+                               model_config=SimpleNamespace(model_is_mrope=False)),
         model=SimpleNamespace(forward_host_ctx=lambda *args: nullcontext()),
         mtp=SimpleNamespace(forward=lambda ids, hidden: ids.float()[:, None],
                             greedy=lambda hidden: hidden[:, 0].to(torch.int32) + 1, map_tokens=lambda ids: ids))
@@ -367,3 +368,347 @@ def test_reject_with_draft_probs_commits_the_target_distribution():
     assert torch.equal(emitted[greedy], (drafts[greedy] == argmax[:k]).cumprod(dim=1).sum(dim=1))
     committed = torch.arange(k + 1, device=device) <= emitted[greedy].unsqueeze(1)
     assert torch.equal(out[greedy][committed], argmax.expand(int(greedy.sum()), -1)[committed])
+
+
+@pytest.mark.parametrize("skip_last", [False, True])
+@pytest.mark.parametrize(("algorithm", "prefetch"), [("eagle3", False), ("mtp", False), ("mtp", True)])
+def test_external_three_level_restarts_at_the_corrected_anchor(skip_last, algorithm, prefetch):
+    from types import SimpleNamespace as NS
+    from freetoken.core import Batch, Req
+    from freetoken.spec.runner import SpecRunner
+
+    # One request accepts both drafts, the other rejects its first. Starting the
+    # next round at the raw Draft tail would leak the rejected token into Full Verify.
+    runner = object.__new__(SpecRunner)
+    queues = []
+    runner.experts = NS(cache=NS(num_layers=1), top_k=3, gap_capacity=0, refs=torch.zeros(1),
+                        hint_history=torch.empty(1, 1, 6, 3, dtype=torch.int32), join_gap=lambda: None,
+                        set_phase=lambda phase: None, queue_preverify_prefix=lambda x, w: queues.append(x.clone())) if prefetch else None
+    runner.config = NS(speculative_algorithm=algorithm, speculative_depth=2, speculative_max_loops=2,
+                       speculative_preverify_top_h=1,
+                       speculative_skip_last_preverify=skip_last)
+    runner.k, runner.device = 6 - int(skip_last), torch.device("cpu")
+    table = torch.arange(48, dtype=torch.int32).reshape(2, 24)
+    reqs = [Req(torch.ones(4, dtype=torch.int32), i, 3, 12, i, None, None) for i in range(2)]
+    batch = Batch(reqs, "verify", rows_per_req=runner.k+1)
+    batch.input_ids = torch.tensor([[10]*(runner.k+1), [20]*(runner.k+1)], dtype=torch.int32).flatten()
+    batch.active_table_idx = torch.tensor([0, 1])
+    visited = []
+    def chain(row, pos, token, n):
+        visited.append((row, pos, int(token.item())))
+        return token + torch.arange(1, n+1)
+    def chains(rows, starts, tokens, n):
+        assert len(rows) == 2
+        visited.extend(zip(rows.tolist(), starts, tokens.tolist()))
+        return tokens[:, None] + torch.arange(1, n+1)
+    def logits(inner):
+        assert inner.preverify_top_h == 1
+        assert inner.size == (2 if algorithm == "mtp" else 1)
+        expected = torch.cat([table[r.table_idx, r.cached_len:r.device_len] for r in inner.reqs])
+        assert torch.equal(inner.out_loc, expected)
+        if prefetch:
+            runner.experts.hint_history[0, 0, :len(inner.input_ids)] = inner.input_ids[:, None]
+        delta = torch.tensor([1 if r.table_idx == 0 else 4 for r in inner.reqs])
+        next_ids = inner.input_ids + delta.repeat_interleave(inner.rows_per_req)
+        return torch.nn.functional.one_hot(next_ids.long(), 64).float()
+    runner.proposer = NS(chain=chain, chains=chains, feature_sink=lambda b: None, materialize=lambda b: None)
+    runner.engine = NS(page_table=table, forward_logits=logits, attn_backend=NS(prepare_metadata=lambda b: None))
+    runner._preverify(batch)
+    if algorithm == "mtp":
+        assert visited == [(0, 3, 10), (1, 3, 20), (0, 6, 13), (1, 4, 24)]
+    else:
+        assert visited == [(0, 3, 10), (0, 6, 13), (1, 3, 20), (1, 4, 24)]
+    assert batch.speculative_draft_counts == ([5, 3] if skip_last else [6, 2])
+    second = batch.input_ids.view(2,-1)[1, 1:1+batch.speculative_draft_counts[1]]
+    assert second.tolist() == ([24, 25, 26] if skip_last else [24, 28])
+    assert batch.preverify_top_h is None
+    if prefetch:
+        hints = queues[-1][0, :, 0].view(2, -1)
+        expected = ([10, 11, 12], [20]) if skip_last else (list(range(10, 16)), [20, 24])
+        for row, ids in zip(hints, expected):
+            assert row.tolist() == ids + [-1] * (row.numel() - len(ids))
+
+
+def test_eagle3_paged_prefix_and_rollback_match_full_attention(tmp_path):
+    """Reusing a rejected slot must use its new target features and shifted token."""
+    from types import SimpleNamespace as NS
+
+    import torch.nn.functional as F
+    from safetensors.torch import save_file
+    from freetoken.models.qwen3_moe.eagle3 import Eagle3Draft
+    from freetoken.spec.assistant import Eagle3Proposer
+
+    g = torch.Generator().manual_seed(42)
+    h, d, heads, kv, v, dv = 8, 4, 2, 1, 32, 16
+    cfg = dict(architectures=["LlamaForCausalLMEagle3"], num_hidden_layers=1, hidden_act="silu",
+               hidden_size=h, vocab_size=v, num_attention_heads=heads, num_key_value_heads=kv, head_dim=d,
+               intermediate_size=12, draft_vocab_size=dv, rms_norm_eps=1e-6, rope_theta=10000)
+    shapes = {"fc": (h, 3*h), "lm_head": (dv, h), "norm": (h,), "midlayer.hidden_norm": (h,),
+              "midlayer.input_layernorm": (h,), "midlayer.post_attention_layernorm": (h,),
+              "midlayer.self_attn.q_proj": (heads*d, 2*h), "midlayer.self_attn.k_proj": (kv*d, 2*h),
+              "midlayer.self_attn.v_proj": (kv*d, 2*h), "midlayer.self_attn.o_proj": (h, heads*d),
+              "midlayer.mlp.gate_proj": (12, h), "midlayer.mlp.up_proj": (12, h), "midlayer.mlp.down_proj": (h, 12)}
+    weights = {key+".weight": torch.randn(shape, generator=g) for key, shape in shapes.items()}
+    weights["d2t"] = torch.arange(dv)
+    save_file(weights, str(tmp_path / "model.safetensors"))
+    p = object.__new__(Eagle3Proposer)
+    p.ctx = NS(page_table=torch.tensor([[7, 2, 5, 0, 4]]))
+    p.hidden, p.kv = torch.full((8, h), torch.nan), torch.full((2, 8, kv, d), torch.nan)
+    p.device = torch.device("cpu")
+    embed = torch.nn.Embedding.from_pretrained(torch.randn(v, h, generator=g))
+    p.draft = Eagle3Draft(str(tmp_path), cfg, NS(hidden_size=h, vocab_size=v, num_layers=12),
+                          embed, p.device, torch.float32)
+    p.taps = p.draft.taps
+    tokens = torch.tensor([11, 4, 15, 3, 8])
+    taps = [torch.randn(5, h, generator=g) for _ in p.taps]
+    for start, end in [(0, 2), (2, 5), (3, 5)]:
+        if start == 3:
+            tokens[3:] = torch.tensor([18, 22])
+            for x in taps:
+                x[3:] = torch.randn(2, h, generator=g)
+        slots = p.ctx.page_table[0, start:end]
+        p.materialize(NS(input_ids=tokens[start:end], out_loc=slots,
+                         features=NS(spans=[(0, start, end)], rows={i: x[start:end] for i, x in zip(p.taps, taps)})))
+    linear = lambda x, key: F.linear(x, weights[key+".weight"])
+    norm = lambda x, key: F.rms_norm(x, (h,), weights[key+".weight"], eps=cfg["rms_norm_eps"])
+    positions = torch.arange(5).float()[:, None]
+    angle = (positions * (10000 ** (-torch.arange(0,d,2).float()/d))).repeat(1, 2)[:, None]
+    rotate = lambda x: x * angle.cos() + torch.cat((-x[...,d//2:], x[...,:d//2]), dim=-1) * angle.sin()
+    hidden = linear(torch.cat(taps, dim=-1), "fc")
+    pending = torch.tensor([9])
+    x = torch.cat((norm(embed(torch.cat((tokens[1:], pending))), "midlayer.input_layernorm"),
+                   norm(hidden, "midlayer.hidden_norm")), dim=-1)
+    q = rotate(linear(x, "midlayer.self_attn.q_proj").reshape(-1, heads, d))[-1]
+    k = rotate(linear(x, "midlayer.self_attn.k_proj").view(-1, kv, d)).expand(-1, heads, -1)
+    val = linear(x, "midlayer.self_attn.v_proj").view(-1, kv, d).expand(-1, heads, -1)
+    prob = ((q * k).sum(-1) / d**0.5).softmax(0)
+    z = hidden[-1:] + linear((prob[...,None]*val).sum(0).reshape(1,-1), "midlayer.self_attn.o_proj")
+    n = norm(z, "midlayer.post_attention_layernorm")
+    z += linear(F.silu(linear(n, "midlayer.mlp.gate_proj"))*linear(n, "midlayer.mlp.up_proj"), "midlayer.mlp.down_proj")
+    expected = 2*linear(norm(z, "norm"), "lm_head").argmax(-1)
+    assert torch.equal(p.chain(0, 5, pending, 1), expected)
+
+
+@pytest.mark.parametrize("retire", ["eos", "margin"])
+def test_gemma_abort_returns_only_the_canceled_tail_and_keeps_survivor_anchors(retire):
+    from types import SimpleNamespace as NS
+    from freetoken.core import Batch, Req, SamplingParams
+    from freetoken.scheduler.cache import CacheManager
+    from freetoken.spec.gemma_online import GemmaOnlineRuntime, GemmaWindow
+
+    table = torch.zeros(3, 24, dtype=torch.int32)
+    cache = CacheManager(64, 1, table, "naive")
+    reqs = [Req(torch.ones(n, dtype=torch.int32), row, 0, 12, uid, SamplingParams(), None)
+            for uid, (row, n) in enumerate([(2, 3), (0, 6), (1, 4)])]
+    cache.allocate_paged(reqs)
+    for r in reqs:
+        r.complete_one()
+        r.widen_pending(6)
+    cache.allocate_paged(reqs)
+    batch = Batch(reqs, "verify", rows_per_req=7)
+    batch.padded_reqs = reqs
+    batch.active_table_idx = torch.tensor([r.table_idx for r in reqs])
+    batch.positions = torch.cat([torch.arange(r.cached_len, r.device_len) for r in reqs])
+    batch.out_loc = table[batch.active_table_idx.repeat_interleave(7), batch.positions]
+    batch.input_ids = torch.tensor([10, 20, 30], dtype=torch.int32).repeat_interleave(7)
+    runner = NS(device=table.device, k=6, experts=None,
+                config=NS(speculative_depth=2, speculative_max_loops=2, speculative_preverify_top_h=1,
+                          speculative_skip_last_preverify=False),
+                engine=NS(page_table=table, attn_backend=NS(prepare_metadata=lambda b: None)),
+                proposer=NS(chains=lambda rows, starts, tokens, n: tokens[:, None] + torch.arange(1, n+1),
+                            feature_sink=lambda b: None, materialize=lambda b: None),
+                _target_logits=lambda b, first: torch.nn.functional.one_hot(b.input_ids.long() + 1, 64))
+    runtime = GemmaOnlineRuntime(runner)
+    # Stop the last survivor at EOS or at a weak non-final position. Removing
+    # the middle row must preserve its stopped state, anchor and Full mask.
+    if retire == "margin":
+        runner.trispec = NS(margin=0.5)
+        confident = runner._target_logits
+        runner._target_logits = lambda b, first: confident(b, first) * torch.where(
+            b.input_ids[:, None] == 31, 0.25, 1.0)
+    runtime.window = GemmaWindow(runner, batch, {31} if retire == "eos" else set())
+    assert runtime.window.advance()
+    before = set(cache.free_slots.tolist())
+    dropped = set(table[0, 6:13].tolist())
+    runtime.release(NS(cache_manager=cache), reqs[1])
+    assert len(cache.free_slots) == len(before) + 7
+    assert set(cache.free_slots.tolist()) == before | dropped
+    table[0].fill_(-1)
+    assert not runtime.window.advance()
+    runtime.window.finish()
+    assert batch.reqs == [reqs[0], reqs[2]]
+    assert batch.active_table_idx.tolist() == [2, 1]
+    assert torch.equal(batch.out_loc, torch.cat((table[2, 3:10], table[1, 4:11])))
+    retained = 1 if retire == "eos" else 3
+    assert runtime.window.rounds == [2, 1]
+    assert batch.speculative_draft_counts == [6, retained]
+    assert batch.input_ids[:8+retained].tolist() == list(range(10, 17)) + list(range(30, 31+retained))
+    assert batch.speculative_row_mask.tolist() == [True] * (8+retained) + [False] * (6-retained)
+
+
+def test_gemma_assistant_reads_last_live_window_of_its_own_row(monkeypatch):
+    from types import SimpleNamespace as NS
+    from freetoken.spec import assistant
+
+    # Shared prefix and a rejected suffix whose SWA slots were recycled for another row.
+    full = torch.arange(12).view(12, 1, 1, 1).float()
+    swa = (torch.arange(9) + 40).view(9, 1, 1, 1).float()
+    mapping = torch.tensor([0, 0, 1, 5, 2, 4, 8, 6, 3, 7, 0, 0])
+    pool = NS(translate_loc_from_full_to_swa=lambda s: mapping[s],
+              k_cache=lambda layer: swa if layer == 2 else full,
+              v_cache=lambda layer: 10*(swa if layer == 2 else full))
+    monkeypatch.setattr(assistant, "get_global_ctx", lambda: NS(kv_cache=pool))
+    p = object.__new__(assistant.GemmaMTPProposer)
+    p.window, p.layers = 3, {True: 2, False: 3}
+    kv = p.shared_kv(torch.tensor([1, 2, 9, 4, 7, 6]))
+    for i, factor in enumerate((1, 10)):
+        assert torch.equal(kv["full_attention"][i].flatten(), factor*torch.tensor([1,2,9,4,7,6]))
+        assert torch.equal(kv["sliding_attention"][i].flatten(), factor*torch.tensor([42,46,48]))
+
+
+def test_adaptive_assistant_never_restores_a_suffix_after_low_confidence():
+    from types import SimpleNamespace as NS
+    from freetoken.core import Batch
+    from freetoken.engine.sample import draft_confidence
+    from freetoken.spec.gemma_online import GemmaWindow
+
+    # Extra low-ranked tokens make the full-softmax probability fall below
+    # the threshold even when the top-ten probability is above it.
+    logits = torch.zeros(2, 3, 32)
+    logits[:, :, 0] = torch.tensor([[3., 0., 3.], [0., 3., 3.]])
+    scores = draft_confidence(logits)
+    draft = torch.tensor([[10, 11, 12], [13, 14, 15]])
+    runner = NS(k=3, device=torch.device("cpu"), experts=None,
+                proposer=NS(draft_p_min=0.60, chains=lambda *args: (draft, scores)),
+                config=NS(speculative_depth=3, speculative_skip_last_preverify=True, speculative_max_loops=1),
+                engine=NS(attn_backend=NS(prepare_metadata=lambda batch: None)))
+    batch = Batch([NS(max_device_len=10, cached_len=1) for _ in range(2)], "verify", rows_per_req=4)
+    batch.active_table_idx = torch.arange(2)
+    batch.input_ids = torch.tensor([1, 0, 0, 0, 2, 0, 0, 0])
+    window = GemmaWindow(runner, batch, set())
+    assert not window.advance()
+    window.finish()
+    assert batch.input_ids.tolist() == [1, 10, 0, 0, 2, 0, 0, 0]
+    assert batch.speculative_row_mask.tolist() == [True, True, False, False, True, False, False, False]
+
+
+def test_gemma_assistant_graph_uses_only_live_pages_and_one_kv_snapshot():
+    from types import SimpleNamespace as NS
+    from freetoken.spec.gemma_graph import GemmaDraftGraph
+
+    reads = []
+
+    def shared(slots):
+        reads.append(slots.tolist())
+        return {"full_attention": slots}
+
+    def model(*, inputs_embeds, attention_mask, position_ids, shared_kv_states, use_cache):
+        assert position_ids.tolist() == [[2], [4]] and not use_cache
+        assert attention_mask["full_attention"].flatten().tolist() == [-torch.inf, -torch.inf, 0, 0, 0, 0, 0, 0]
+        return NS(last_hidden_state=inputs_embeds)
+
+    p = NS(device="cpu", window=4, ctx=NS(page_table=torch.tensor([[1, 2, 3, 4], [3, 1, -1, 999]])),
+           hidden=torch.arange(5).float()[:, None], shared_kv=shared, embed=NS(forward=lambda t: t.float()),
+           draft=NS(model=model, pre_projection=lambda x: x, post_projection=lambda x: x[..., -1:],
+                    config=NS(use_ordered_embeddings=False), lm_head=lambda x: x))
+    graph = GemmaDraftGraph(p, 2)
+    graph.row.copy_(torch.tensor([1, 0]))
+    graph.length.copy_(torch.tensor([2, 4]))
+    graph.token.zero_()
+    assert graph._chain(p, 2).tolist() == [[1, 0], [1, 1]]
+    assert reads == [[[3, 3, 3, 1], [1, 2, 3, 4]]]
+
+
+@pytest.mark.parametrize(("first", "cutoff", "defer"), [(True, 2, True), (False, 1, True), (False, 2, False)])
+def test_gemma_assistant_graph_joins_only_active_preverify_streams(first, cutoff, defer):
+    from types import SimpleNamespace as NS
+    from freetoken.spec.runner import SpecRunner
+
+    runner = object.__new__(SpecRunner)
+    runner.engine = None
+    runner.experts = NS(phase="preverify", layer_quotas=(0, 1), prefetch_cutoff=cutoff)
+    runner._gemma_graphs = {(False, first, 2, 5): NS(forward=lambda engine, batch: batch)}
+    batch = runner._target_logits(NS(rows_per_req=5, size=2), first=first)
+    assert getattr(batch, "defer_preverify_prefetch", False) is defer
+
+
+def test_gemma_assistant_graph_shutdown_releases_paged_draft_and_target(monkeypatch):
+    from types import SimpleNamespace as NS
+    from freetoken.engine import engine
+    from freetoken.spec.assistant import GemmaMTPProposer
+    from freetoken.spec.runner import SpecRunner
+
+    calls = []
+    monkeypatch.setattr(torch.distributed, "destroy_process_group", lambda: None)
+    monkeypatch.setattr(engine, "destroy_distributed", lambda: None)
+    spec = object.__new__(SpecRunner)
+    spec.proposer = object.__new__(GemmaMTPProposer)
+    spec.proposer.hidden = spec.proposer.draft_graph = spec.proposer.ctx = object()
+    spec._gemma_graphs, spec.tree_captures = {"full": object()}, {}
+    spec.experts = NS(close=lambda *, abort: calls.append(abort))
+    target = NS(spec=spec, config=NS(speculative_mode="three_level_gpu", speculative_prefetch=True),
+                cpu_moe_executor=None, graph_runner=NS(destroy_cuda_graphs=lambda: None))
+    engine.Engine.shutdown(target)
+    assert calls == [True] and target.spec is None
+    assert spec.experts is spec._gemma_graphs is None
+    assert spec.proposer.hidden is spec.proposer.draft_graph is spec.proposer.ctx is None
+
+
+def test_gemma_assistant_graph_replay_masks_only_padding_after_shorter_and_longer_drafts():
+    from types import SimpleNamespace as NS
+    from freetoken.spec.gemma_graph import GemmaVerifyGraph
+
+    graph = object.__new__(GemmaVerifyGraph)
+    graph.buffer = NS(copy_from=lambda batch: None)
+    graph.backend = NS(prepare_for_replay=lambda batch: None)
+    graph.mask = torch.empty(16, dtype=torch.bool)
+    snapshot = graph.mask
+    graph.hidden = graph.logits = None
+    graph.graph = NS(replay=lambda: None)
+    from freetoken.spec.gemma_online import _row_mask
+
+    for drafts in ([7, 0], [2, 5], [6, 3]):
+        mask = _row_mask([n + 1 for n in drafts], 8, torch.device("cpu"))
+        batch = NS(speculative_row_mask=mask, features=NS(final_hidden=lambda hidden: None))
+        graph.forward(None, batch)
+        assert torch.equal(snapshot.view(2, 8), torch.arange(8) <= torch.tensor(drafts)[:, None])
+
+
+@pytest.mark.parametrize(("arch", "method", "prefetch", "graph"), [
+    ("Gemma4ForConditionalGeneration", "mtp", False, None),
+    ("Gemma4ForConditionalGeneration", "mtp", True, None),
+    ("Gemma4ForConditionalGeneration", "mtp", None, None),
+    ("Gemma4ForConditionalGeneration", "mtp", True, "full"),
+    ("Gemma4ForConditionalGeneration", "mtp", False, "full"),
+    ("Qwen3MoeForCausalLM", "eagle3", False, None),
+])
+def test_three_level_worker_config_preserves_window_when_assigned_a_gpu(monkeypatch, tmp_path, arch, method, prefetch, graph):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from freetoken.distributed import DistributedInfo
+    from freetoken.engine.config import EngineConfig
+    from freetoken.models.register import get_model_spec
+    from freetoken.server.args import ServerArgs
+
+    monkeypatch.setattr(EngineConfig, "model_spec", get_model_spec(arch))
+    monkeypatch.setattr(EngineConfig, "model_config", SimpleNamespace(num_experts_per_tok=8, num_moe_layers=30))
+    args = ServerArgs(model_path=str(tmp_path), dtype=torch.bfloat16, tp_info=DistributedInfo(0, 1),
+                      speculative_mode="three_level_gpu", speculative_draft_model_path=str(tmp_path),
+                      speculative_max_loops=3, speculative_depth=2, speculative_submit_tokens=8,
+                      speculative_prefetch=prefetch, moe_cache_scope="per-layer-buffered",
+                      speculative_graph=graph, max_running_req=1, attention_backend="triton",
+                      max_seq_len_override=32)
+    worker = replace(replace(args, gpu_assigned=("test-gpu",)), tp_info=DistributedInfo(0, 1))
+    assert worker.speculative_algorithm == method and worker.decode_rows_per_req == 8
+    assert worker.speculative_graph == (graph or "eager")
+    enabled = method == "mtp" if prefetch is None else prefetch
+    assert worker.speculative_prefetch is enabled
+    assert worker.speculative_prefetch_top_k == (3 if enabled else None)
+    if graph == "full":
+        concurrent = replace(worker, max_running_req=8)
+        assert concurrent.max_running_req == 8 and concurrent.decode_rows_per_req == 8
+        with pytest.raises(ValueError, match="triton"):
+            replace(concurrent, attention_backend="flashinfer")
+    if method == "eagle3":
+        with pytest.raises(ValueError, match="Gemma MTP"):
+            replace(worker, speculative_graph="full")

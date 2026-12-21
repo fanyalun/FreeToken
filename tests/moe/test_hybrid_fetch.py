@@ -337,6 +337,24 @@ def test_speculative_hybrid_bandwidth_partition_preserves_routes(rows, fraction,
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_buffered_window_counts_only_committed_top_four_inputs():
+    from freetoken.moe.speculative_gpu import _decide
+
+    rows = torch.tensor([[0, 2, 3, 4, 5], [2, 3, 4, 1, 6], [7, 5, 6, 2, 4]], device="cuda", dtype=torch.int32)
+    history = torch.stack((rows, rows.flip(0))).view(2, 1, 3, 5)
+    widths = torch.full((2, 1), 3, device="cuda", dtype=torch.int32)
+    refs = torch.zeros((1, 8), device="cuda", dtype=torch.int32)
+    prefix = torch.full_like(refs, 2147483647)
+    queue = prefix.clone()
+    for loop, accepted in enumerate((2, 1)):
+        _decide[(1,)](refs, history, widths, queue, accepted, loop, 1, 8, 5, 8,
+                      INNER_ROWS=3, PROTECT_TOP_K=4, prefix_queue=prefix, PREFETCH_TOP_K=4, BUFFERED=True)
+    expected = torch.cat((rows[:2, :4], rows[2:, :4])).flatten()
+    assert torch.equal(refs[0], torch.bincount(expected.long(), minlength=8))
+    assert prefix.tolist() == [[0, 3, 0, 1, 2, 1, 2, 0]]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 @pytest.mark.parametrize("rows,topk,renormalize,retain_routes,request_rows,prefetch_top_k,native_prefetch", [
     (4, 3, False, False, 4, 0, False), (4, 8, True, True, 4, 0, False),
     (96, 8, False, True, 24, 0, False), (96, 3, True, True, 4, 0, False),

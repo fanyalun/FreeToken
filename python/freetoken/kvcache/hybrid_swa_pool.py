@@ -372,7 +372,15 @@ def _naive_swa_num_tokens(config) -> int:
     the shared paged pool (memory-efficient naive with prefill-time freeing is a follow-up)."""
     swa_group = config.model_config.swa_attention_group()
     assert swa_group is not None
-    width = align_ceil(swa_group.sliding_window + config.max_forward_len + 1, 32)
+    headroom = max(config.max_forward_len, getattr(config, "decode_rows_per_req", 1))
+    width = align_ceil(swa_group.sliding_window + headroom + 1, 32)
+    if (getattr(config, "speculative_mode", None) == "three_level_gpu"
+            and config.speculative_graph == "full" and config.page_size == 1
+            and config.max_seq_len <= swa_group.sliding_window):
+        # With no prefix retention, each live row fits in a single context
+        # plus its speculative tail. A batch-wide prefill budget per request
+        # would reserve unreachable pages at the expense of graph storage.
+        width = min(width, align_ceil(config.max_seq_len + config.decode_rows_per_req + 1, 32))
     return (config.max_running_req + 1) * width
 
 
@@ -391,7 +399,9 @@ def _swa_per_req_swa_floor(config) -> int:
     window = next(g.sliding_window for g in config.model_config.kv_cache_group_specs() if g.is_swa)
     ps = config.page_size
     locked = ((window + _SWA_RETAIN_GAP + ps - 1) // ps) * ps
-    floor = locked + window + _SWA_EVICTION_INTERVAL + 2 * ps
+    # Verify frees before each allocation and can advance one full chain in that step.
+    width = getattr(config, "decode_rows_per_req", 1)
+    floor = locked + window + (width if width > 1 else _SWA_EVICTION_INTERVAL) + 2 * ps
     if getattr(config, "special_token_ckpt", False):
         floor += window + _SWA_RETAIN_GAP + _SWA_EVICTION_INTERVAL
     return floor

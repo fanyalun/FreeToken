@@ -34,6 +34,8 @@ class ModelSpec:
     encoders: tuple[EncoderSpec, ...] = ()
     # speculative method -> "module:Class" of the family's draft for it
     spec_drafts: tuple[tuple[str, str], ...] = ()
+    # Families whose external assistant also owns the feature/KV protocol.
+    spec_proposers: tuple[tuple[str, str], ...] = ()
 
 
 # Multimodal wrappers store the text tower under model.language_model.
@@ -149,6 +151,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         "freetoken.models.qwen3_moe",
         "Qwen3MoeForCausalLM",
         packed_modules_mapping=_DENSE_PACKED + _EXPERTS_PACKED,
+        spec_proposers=(("eagle3", "freetoken.spec.assistant:Eagle3Proposer"),),
     ),
     # llama.cpp qwen2 / qwen3 / qwen3moe GGUF: the same model classes with every tensor in its packed ggml type
     "Qwen2GGUFForCausalLM": ModelSpec(
@@ -426,6 +429,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         packed_modules_mapping=_GEMMA4_PACKED,
         mm_processor=_GEMMA4_PROCESSOR,
         encoders=_GEMMA4_ENCODERS,
+        spec_proposers=(("mtp", "freetoken.spec.assistant:GemmaMTPProposer"),),
     ),
     "Gemma4ForCausalLM": ModelSpec(
         "freetoken.models.gemma4",

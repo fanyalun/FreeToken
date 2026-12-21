@@ -7,6 +7,7 @@ from typing import Optional
 import torch
 from einops import rearrange
 
+from freetoken.core import get_active_batch
 from freetoken.kernel.fla.chunk_delta_h import chunk_gated_delta_rule_fwd_h
 from freetoken.kernel.fla.chunk_fwd import chunk_gated_delta_rule_fwd_intra
 from freetoken.kernel.fla.chunk_o import chunk_fwd_o
@@ -45,8 +46,24 @@ def chunk_gated_delta_rule_fwd(
         g, chunk_size=CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
     )
 
+    # Only the first idle Qwen prefill supplies this buffer. Reuse disjoint
+    # regions for the five live BF16 temporaries, falling back on larger prompts.
+    wu = delta = output = None
+    buf = getattr(get_active_batch(), "gdn_prefill_scratch", None)
+    if (buf is not None and chunk_indices is not None and torch.is_inference_mode_enabled()
+            and buf.is_contiguous() and q.device == k.device == v.device == buf.device
+            and q.dtype == k.dtype == v.dtype == buf.dtype == torch.bfloat16
+            and q.shape == k.shape and k.shape[-1] == v.shape[-1] and v.shape[0] == 1):
+        n = v.numel()
+        m = len(chunk_indices) * v.shape[-2] * v.shape[-1] * k.shape[-1]
+        required = 4*n + m
+        if required <= buf.numel():
+            u, w, v_new, output, h = buf.view(-1)[:required].split((n, n, n, n, m))
+            wu, delta = (u, w), (h, v_new)
+
     # fused kkt + solve_tril + recompute_w_u
     w, u, A = chunk_gated_delta_rule_fwd_intra(
+        workspace=wu,
         k=k,
         v=v,
         g=g,
@@ -56,6 +73,7 @@ def chunk_gated_delta_rule_fwd(
     )
 
     h, v_new = chunk_gated_delta_rule_fwd_h(
+        workspace=delta,
         k=k,
         w=w,
         u=u,
@@ -67,6 +85,7 @@ def chunk_gated_delta_rule_fwd(
         inplace_update=inplace_update,
     )
     o = chunk_fwd_o(
+        workspace=output,
         q=q,
         k=k,
         v=v_new,

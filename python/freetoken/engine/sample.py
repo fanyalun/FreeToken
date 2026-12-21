@@ -20,7 +20,12 @@ class BatchSamplingArgs:
 
 
 def make_device_tensor(data: List, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
-    return torch.tensor(data, dtype=dtype, pin_memory=True).to(device, non_blocking=True)
+    return torch.tensor(data, dtype=dtype, pin_memory=device.type == "cuda").to(device, non_blocking=True)
+
+
+def draft_confidence(logits: torch.Tensor) -> torch.Tensor:
+    """Greedy token probability normalized over the ten leading logits."""
+    return logits.topk(10, dim=-1).values.float().softmax(-1)[..., 0]
 
 
 def sampling_module():

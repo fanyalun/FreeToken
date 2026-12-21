@@ -73,6 +73,7 @@ class SpeculativeWindow:
     loops: list[dict] = field(default_factory=list)
     tail_draft: dict | None = None
     skip_last_preverify: bool = False
+    stopped: bool = False
 
     @property
     def candidate_count(self):

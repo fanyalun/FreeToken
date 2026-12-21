@@ -296,7 +296,13 @@ class PreverifyTreeRuntime:
         experts.retain_routes = not preverify
         experts.loop_count, experts.verify_rows = 0, len(reqs) * width
         refs = None
-        if not preverify:
+        if getattr(experts, "buffered", False):
+            retained = [w.routes for w in windows if w.routes is not None]
+            if retained:
+                queue = experts.prefix_queue if preverify and experts.prefetch else experts.queue
+                experts.queue_gap_routes(torch.cat(retained, dim=1), width, queue=queue)
+            refs = experts.refs.clone() if not preverify and self.graphs is not None else None
+        elif not preverify:
             refs = torch.zeros_like(experts.refs).view(experts.cache.num_layers, -1)
             for window in windows:
                 if window.routes is not None:
@@ -311,7 +317,8 @@ class PreverifyTreeRuntime:
                 with engine.model.forward_host_ctx(batch, False):
                     predicted, hidden = self.runner._target(batch, preverify=preverify, top2=preverify)
             experts.check_error()
-            routes = experts.history[0, :, :len(reqs) * width].clone() if preverify else None
+            history = experts.hint_history if getattr(experts, "buffered", False) else experts.history
+            routes = history[0, :, :len(reqs) * width].clone() if preverify else None
         finally:
             experts.close()
         return trees, predicted, hidden.view(len(reqs), width, -1), state, routes
@@ -352,6 +359,9 @@ class PreverifyTreeRuntime:
         pool = self.engine.linear_state_pool
         if pool is not None:
             pool.verify_scratch.commit(pool, [gdn_slot(r) for r in reqs], counts)
+        experts = self.coordinator.experts
+        if getattr(experts, "buffered", False):
+            experts.commit_heat(counts, width, paths)
         events, owners = [], []
         for i, (req, window, count, ended) in enumerate(zip(reqs, windows, counts, terminal)):
             if ended:

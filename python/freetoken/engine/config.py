@@ -50,7 +50,7 @@ class EngineConfig:
     moe_cache_auto: bool = False
     # --moe-cache-mem: slot-cache budget in bytes, turned into a slot count once the expert banks are loaded
     moe_cache_mem: int | None = None
-    # --moe-cache-scope: unified (one LRU pool per expert quant) or per-layer (one pool per layer)
+    # unified shares by expert format, per-layer isolates LRU, per-layer-buffered also reserves shared scratch
     moe_cache_scope: str = "unified"
     # --moe-cache-split: how pools share the slots; equal or profile:<path> (by expert use from a profile file)
     moe_cache_split: str = "equal"
@@ -108,6 +108,9 @@ class EngineConfig:
     speculative_submit_tokens: int = 0
     speculative_max_loops: int = 4
     speculative_skip_last_preverify: bool = False
+    speculative_prompt_lookup: int = 0
+    speculative_routed_prefill: int = 0
+    speculative_seed_experts: bool = False
     speculative_preverify_policy: str = "fixed_topk"
     speculative_preverify_token_map: bool = False
     speculative_preverify_top_k: int | None = None

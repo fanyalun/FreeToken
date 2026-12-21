@@ -181,7 +181,7 @@ class CacheManager:
             r.mamba_last_track_seqlen = a
             r.mamba_next_track_idx = 1 - r.mamba_next_track_idx
 
-    def maybe_free_swa_out_of_window(self, reqs: List[Req], *, forward_iter: int) -> None:
+    def maybe_free_swa_out_of_window(self, reqs: List[Req], *, forward_iter: int, verify: bool = False) -> None:
         """Proactively free each decoding request's now-out-of-window SWA slots, bounding its swa
         footprint to ~one window so a smaller-than-full swa pool (swa_full_tokens_ratio<1) stays
         viable. Mirrors sglang ``ScheduleBatch.maybe_evict_swa`` / ``free_swa_out_of_window_slots``:
@@ -190,7 +190,7 @@ class CacheManager:
         (reused) prefix so it only frees its OWN slots, never the tree-shared prefix's swa; and keep
         a ``window + page_size`` margin so the freed slots are out-of-window for every in-flight
         forward."""
-        if not self.swa_paged or forward_iter % _SWA_EVICTION_INTERVAL != 0:
+        if not self.swa_paged or (not verify and forward_iter % _SWA_EVICTION_INTERVAL != 0):
             return
         window = self.sliding_window_size
         for req in reqs:
@@ -647,9 +647,11 @@ class CacheManager:
         """
         start = div_ceil(keep_len, self.page_size) * self.page_size
         end = div_ceil(drop_len, self.page_size) * self.page_size
-        assert not self.swa_paged, "rollback_tail frees no SWA slots; speculative decoding rejects SWA targets"
         if end > start:
-            self._free(self.page_table[req.table_idx, start:end])
+            tail = self.page_table[req.table_idx, start:end]
+            if self.swa_paged:
+                self._free_swa(tail)
+            self._free(tail)
 
     def _page_to_token(self, pages: torch.Tensor) -> torch.Tensor:
         if self.page_size == 1:

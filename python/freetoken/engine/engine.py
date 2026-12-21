@@ -75,6 +75,14 @@ def _clamp_decode_batch_to_pools(config: EngineConfig, pool_sizes: list[int]) ->
         object.__setattr__(config, "cuda_graph_bs", [bs for bs in config.cuda_graph_bs if bs <= limit])
 
 
+def _buffered_stage_slots(config, slot_cap: int | None = None) -> int:
+    if getattr(config, "moe_cache_scope", "unified") != "per-layer-buffered":
+        return 0
+    e = config.model_config.num_experts
+    fits_two = slot_cap is None or slot_cap >= 2 * e + config.model_config.num_moe_layers
+    return 2 * e if config.moe_prefill_overlap and fits_two else e
+
+
 def _require_offload_cache_size(cache_size: int, num_experts: int) -> None:
     """The offload MoE cache needs at least one slot per expert per layer. A too-small size
     (e.g. a bare offload run with moe_cache_size unset and auto disabled) must fail loudly."""
@@ -219,7 +227,9 @@ def _adjust_spec_config(config, override, windowed_kv: bool) -> None:
     runner = _spec_runner()
     runner.adjust_config(config, override)
     override("spec_slot_states", runner.slot_states(config))
-    if windowed_kv:
+    if windowed_kv and not (config.speculative_algorithm == "mtp"
+                            and config.hf_config.architectures[0] == "Gemma4ForConditionalGeneration"
+                            and config.model_spec.spec_proposers):
         raise ValueError(
             "speculative decoding does not support targets with sliding-window or DSV4 window-tier KV yet: "
             "their window frees would release slots a verify step still reads"
@@ -676,6 +686,9 @@ class Engine:
     def generate_speculative(self, input_ids, *, max_tokens, eos_ids=(), cancel=None, prompt_chunk_size=None, images=None):
         """Generate from a tokenized prompt and optional raw images in placeholder order."""
         if self.speculative_runner is None:
+            if self.spec is not None and self.config.model_spec.spec_proposers:
+                return self.spec.generate(input_ids, max_tokens=max_tokens, eos_ids=eos_ids,
+                                          cancel=cancel, prompt_chunk_size=prompt_chunk_size, images=images)
             raise ValueError("enable speculative_mode=three_level_gpu")
         return self.speculative_runner.generate(input_ids, max_tokens=max_tokens,
             eos_ids=tuple(eos_ids), cancel=cancel, prompt_chunk_size=prompt_chunk_size, images=images)
@@ -695,7 +708,7 @@ class Engine:
             spec_fixed, draft_page = self._spec_budget(config)
             workspace += spec_fixed
             per_page += draft_page
-            mode = "MTP"
+            mode = config.speculative_algorithm.upper()
         budget = int(config.memory_ratio * self._baseline_free)
         plan = plan_static_memory(capacity_tokens=capacity, kv_pages=pages, budget_bytes=budget,
             weights_bytes=self._weights_bytes, kv_bytes=(pages + 1) * per_page,
@@ -840,7 +853,8 @@ class Engine:
         cache_per_page += draft_page
         num_experts = config.model_config.num_experts
         total_experts = config.model_config.num_moe_layers * num_experts
-        return resolve_moe_cache_auto(
+        stage_slots = _buffered_stage_slots(config)
+        size, pages, overlap = resolve_moe_cache_auto(
             baseline_free=self._baseline_free,
             weights_bytes=self._weights_bytes,
             memory_ratio=config.memory_ratio,
@@ -848,12 +862,17 @@ class Engine:
             fixed_cache_size=fixed_cache_size,
             per_expert_bytes=expert_bytes_per_slot(banks.sources),
             num_experts=num_experts,
-            total_experts=total_experts,
-            prefill_overlap=config.moe_prefill_overlap,
+            total_experts=total_experts + stage_slots,
+            min_slots=num_experts + config.model_config.num_moe_layers if stage_slots else 0,
+            # Buffered mode can use one stage at the memory floor. Check the second against the actual allocation.
+            prefill_overlap=config.moe_prefill_overlap and not stage_slots,
             kv_reserve_tokens=max(config.kv_reserve_tokens, min_reserve),
             page_size=page_tokens,
             max_slots=max_slots if max_slots is not None or method is None else method.slot_limit(),
         )
+        if stage_slots:
+            overlap = _buffered_stage_slots(config, size) == 2 * num_experts
+        return size, pages, overlap
 
     def _init_offload_moe_cache(self, config: EngineConfig) -> OffloadMoeCache:
         from freetoken.moe.expert_banks import is_mixed
@@ -944,21 +963,36 @@ class Engine:
                 f"(--moe-cache-scope per-layer gives each layer its own)"
             )
         self._moe_slot_limit = _slot_limit(layer_methods) if layer_methods is not None else (method.slot_limit() if method is not None else None)
-        # with GPU decode, a pool below num_experts slots bounds the batch; the startup split keeps room for one request's decode step
+        buffer_slots = self._moe_buffer_slots = _buffered_stage_slots(config)
+        if buffer_slots and (cpu_layer_ids or decode_target != "gpu"):
+            raise ValueError("per-layer-buffered requires every MoE layer to decode on the GPU")
+        # Unbuffered GPU pools must each hold one request's decode step at startup.
         pools = self._moe_pools(config.decode_rows_per_req if decode_target == "gpu" else 1)
-        size_cap = sum(p.max_num_slots for p in pools)
+        size_cap = buffer_slots + sum(p.max_num_slots for p in pools)
+        if buffer_slots and self._moe_slot_limit is not None:
+            size_cap = min(size_cap, self._moe_slot_limit)
+
+        def split(slots):
+            return split_slots(slots, pools, self._moe_expert_counts, buffer_slots=buffer_slots)
+
+        def cache_cost(slots):
+            from .cache_budget import expert_pool_bytes
+
+            if buffer_slots:
+                # All buffered banks have a common, unpadded row layout regardless of the split.
+                return slots * (self._moe_layer_slot_bytes[0] + 20)
+            return expert_pool_bytes(banks.sources, pools, split(slots), banks.row_tail_bytes, layer_tags) + slots * 20
+
         fixed_speculative_kv = is_native_sd(config) or (
-            config.speculative_algorithm == "mtp" and config.num_page_override is not None
+            config.speculative_algorithm in ("mtp", "eagle3") and config.num_page_override is not None
         )
         if config.moe_cache_auto and fixed_speculative_kv:
-            from .cache_budget import minimum_staging_slots, expert_pool_bytes
-            minimum = minimum_staging_slots(banks.sources, pools, config.model_config.num_experts,
-                buffers=2 if config.moe_prefill_overlap else 1, counts=self._moe_expert_counts,
-                row_tail_bytes=banks.row_tail_bytes, layer_tags=layer_tags)
-            cost = lambda slots: expert_pool_bytes(banks.sources, pools,
-                split_slots(slots, pools, self._moe_expert_counts), banks.row_tail_bytes, layer_tags) + slots * 20
+            from .cache_budget import minimum_staging_slots
+            minimum = config.model_config.num_experts + len(pools) if buffer_slots else minimum_staging_slots(
+                banks.sources, pools, config.model_config.num_experts, buffers=2 if config.moe_prefill_overlap else 1,
+                counts=self._moe_expert_counts, row_tail_bytes=banks.row_tail_bytes, layer_tags=layer_tags)
             size = self._plan_speculative_memory(minimum=minimum, maximum=size_cap,
-                slot_bytes=expert_bytes_per_slot(banks.sources) + 20, cache_cost=cost)
+                slot_bytes=expert_bytes_per_slot(banks.sources) + 20, cache_cost=cache_cost)
             object.__setattr__(config, "moe_cache_size", size)
         elif config.moe_cache_auto:
             size, pages, overlap = self._resolve_auto_moe_cache_size(config, banks, method, max_slots=size_cap)
@@ -981,9 +1015,10 @@ class Engine:
             per_slot = expert_bytes_per_slot(banks.sources)
             size = min(config.moe_cache_mem // per_slot, size_cap)
             # per_slot is a mean over layers, so with pools of different slot sizes the split can exceed the budget: shrink until it fits
-            while size > 0 and self._moe_pool_bytes(split_slots(size, pools, self._moe_expert_counts)) > config.moe_cache_mem:
+            while not buffer_slots and size > 0 and self._moe_pool_bytes(split(size)) > config.moe_cache_mem:
                 size -= 1
-            overlap = config.moe_prefill_overlap and size >= 2 * config.model_config.num_experts
+            overlap = (_buffered_stage_slots(config, size) == 2 * config.model_config.num_experts if buffer_slots
+                       else config.moe_prefill_overlap and size >= 2 * config.model_config.num_experts)
             object.__setattr__(config, "moe_cache_size", size)
             object.__setattr__(config, "moe_prefill_overlap", overlap)
             logger.info_rank0(
@@ -991,13 +1026,19 @@ class Engine:
                 f"({per_slot / 2**20:.2f} MiB per slot, prefill_overlap={overlap})"
             )
         if is_native_sd(config) and self.baseline_sd_memory_plan is None:
-            from .cache_budget import expert_pool_bytes
-            cost = lambda slots: expert_pool_bytes(banks.sources, pools,
-                split_slots(slots, pools, self._moe_expert_counts), banks.row_tail_bytes, layer_tags) + slots * 20
-            self._plan_speculative_memory(slot_bytes=expert_bytes_per_slot(banks.sources) + 20, cache_cost=cost)
+            self._plan_speculative_memory(slot_bytes=expert_bytes_per_slot(banks.sources) + 20, cache_cost=cache_cost)
         _require_offload_cache_size(config.moe_cache_size, config.model_config.num_experts)
-        pool_sizes = split_slots(config.moe_cache_size, pools, self._moe_expert_counts)
-        if len(pools) > 1:
+        if buffer_slots:
+            selected = _buffered_stage_slots(config, config.moe_cache_size)
+            if selected < buffer_slots:
+                logger.warning_rank0("Only one shared MoE stage fits alongside the private slots. Disabling prefill overlap.")
+                object.__setattr__(config, "moe_prefill_overlap", False)
+            buffer_slots = self._moe_buffer_slots = selected
+        pool_sizes = split(config.moe_cache_size)
+        if buffer_slots:
+            logger.info_rank0(f"MoE shared buffer: {buffer_slots} of {config.moe_cache_size} slots; "
+                              f"{min(pool_sizes)}-{max(pool_sizes)} private slots per layer")
+        elif len(pools) > 1:
             logger.info_rank0(
                 f"MoE slot pools: {config.moe_cache_scope}, {len(pools)} pools of {min(pool_sizes)}-{max(pool_sizes)} "
                 f"slots ({config.moe_cache_split})"
@@ -1041,6 +1082,7 @@ class Engine:
             max_slots=max_slots,
             pool_of_layer=pool_of_layer(pools, config.model_config.num_moe_layers),
             pool_sizes=pool_sizes,
+            buffer_slots=buffer_slots,
         )
         # before set_bank_sources: the residency validation and the copy plan's skip of non-pinned layers key on the CPU-layer set
         cache.cpu_layer_ids = cpu_layer_ids
@@ -1100,13 +1142,14 @@ class Engine:
         return decode_target, split_residency
 
     def _moe_pool_bytes(self, pool_sizes: list[int]) -> int:
-        return sum(s * self._moe_layer_slot_bytes[g[0]] for g, s in zip(self._moe_pool_groups, pool_sizes))
+        return (self._moe_buffer_slots * self._moe_layer_slot_bytes[0]
+                + sum(s * self._moe_layer_slot_bytes[g[0]] for g, s in zip(self._moe_pool_groups, pool_sizes)))
 
     def _moe_pools(self, batch: int) -> list:
-        """The slot pools, each with room for the routed experts of ``batch`` decode tokens."""
+        """Private pool limits. Without a shared buffer each GPU pool must fit the routed batch."""
         model_config = self.config.model_config
         num_experts = model_config.num_experts
-        min_num_slots = min(num_experts, model_config.num_experts_per_tok * batch)
+        min_num_slots = 1 if self._moe_buffer_slots else min(num_experts, model_config.num_experts_per_tok * batch)
         return make_pools(self._moe_pool_groups, num_experts, min_num_slots, self._moe_slot_limit)
 
     def _resolve_hybrid_fetch(self, config: EngineConfig, cache) -> None:
@@ -1323,9 +1366,10 @@ class Engine:
                     "moe_cache_size requested but this model has no MoE offload cache"
                 )
             try:
-                # a rebuild does not lower max_running_req again, so with GPU decode every pool must hold a full batch; hybrid caps its fetches instead
+                # Rebuild preserves max_running_req. Unbuffered GPU pools must hold all rows.
                 batch = config.max_running_req * config.decode_rows_per_req if self.moe_offload_cache.decode_target == "gpu" else 1
-                moe_pool_sizes = split_slots(moe_cache_size, self._moe_pools(batch), self._moe_expert_counts)
+                moe_pool_sizes = split_slots(moe_cache_size, self._moe_pools(batch), self._moe_expert_counts,
+                                             buffer_slots=self._moe_buffer_slots)
                 self.moe_offload_cache.validate_rebuild(moe_cache_size, moe_pool_sizes)
             except ValueError as e:
                 raise CacheRebuildRejected(str(e)) from e
@@ -1477,6 +1521,8 @@ class Engine:
 
     def commit_verify(self, reqs, counts, out: torch.Tensor) -> None:
         """Commit each verified request's first ``counts`` tokens (row i of ``out`` is reqs[i]) to the target's per-request state."""
+        if self.spec is not None:
+            self.spec.on_commit(counts)
         if self.linear_state_pool is not None and self.linear_state_pool.verify_scratch is not None:
             self.linear_state_pool.commit_verify([gdn_slot(r) for r in reqs], counts)
         for req, n, tokens in zip(reqs, counts, out):
@@ -1508,9 +1554,14 @@ class Engine:
         if batch.mm_gather_plan:
             self._run_mm_encoder(batch)
         spec_prefill = self.spec is not None and batch.is_prefill
-        if spec_prefill:
-            batch.features = self.spec.feature_sink(batch)
-        logits = self.forward_logits(batch)
+        if hasattr(batch, "joint_output"):
+            # The paired forward already wrote this prompt's KV and feature sink.
+            logits = batch.joint_output
+            del batch.joint_output
+        else:
+            if spec_prefill:
+                batch.features = self.spec.feature_sink(batch)
+            logits = self.forward_logits(batch)
 
         for req in batch.reqs:
             req.complete_one()
@@ -1590,6 +1641,11 @@ class Engine:
         runner = getattr(self, "speculative_runner", None)
         if runner is not None:
             runner.invalidate()
+        # External three-level graphs and their expert controller live outside graph_runner.
+        if self.spec is not None and self.config.speculative_mode == "three_level_gpu" and (
+                self.config.speculative_prefetch or self.config.speculative_graph == "full"):
+            self.spec.detach(keep_kv=False)
+            self.spec = None
         if self.cpu_moe_executor is not None:
             self.cpu_moe_executor.close()
         self.graph_runner.destroy_cuda_graphs()
@@ -2234,6 +2290,13 @@ def _adjust_config(config: EngineConfig):
                 "No MoE cache sizing flag given; defaulting to --moe-cache-auto for "
                 f"auto-selected strategy {config.moe_strategy!r}"
             )
+
+    if is_moe and getattr(config, "moe_cache_scope", None) == "per-layer-buffered":
+        if config.moe_strategy != "offload":
+            raise ValueError("per-layer-buffered requires GPU expert offload")
+        if (is_native_sd(config) and config.speculative_three_level
+                and (config.speculative_expert_scheduler != "gpu" or config.speculative_execution_implementation != "optimized")):
+            raise ValueError("per-layer-buffered native three-level decoding requires the optimized GPU expert scheduler")
 
     if (
         is_moe

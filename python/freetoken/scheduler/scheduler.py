@@ -67,10 +67,10 @@ ForwardData: TypeAlias = "Tuple[ForwardInput, ForwardOutput]"
 class Scheduler(SchedulerIOMixin):
     online_spec = None
 
-    def __init__(self, config: SchedulerConfig):
+    def __init__(self, config: SchedulerConfig, *, engine=None):
         from freetoken.engine import Engine
 
-        self.engine = Engine(config)
+        self.engine = Engine(config) if engine is None else engine
 
         # use another stream to overlap metadata processing with computation
         self.device = self.engine.device
@@ -83,7 +83,7 @@ class Scheduler(SchedulerIOMixin):
         # initialize other managers
         self.table_manager = TableManager(config.max_running_req, self.engine.page_table)
         self.spec: SpecRuntime | None = self.engine.spec
-        self.online_spec = None
+        self.online_spec = self.spec.make_online_runtime() if self.spec is not None else None
         if self.engine.speculative_runner is not None:
             from freetoken.engine.qwen_online import QwenOnlineRuntime
             self.online_spec = QwenOnlineRuntime(self.engine.speculative_runner)
@@ -453,7 +453,7 @@ class Scheduler(SchedulerIOMixin):
             # post stop-truncation. Never exceeds predicted_n - 1: the request's first
             # committed token came from prefill, outside every verify step.
             req.stats.stamp_token(now)
-            req.stats.draft_n += k
+            req.stats.draft_n += k if batch.speculative_draft_counts is None else batch.speculative_draft_counts[i]
             req.stats.draft_n_accepted += min(n, emitted)
             reply.append(msg)
             if msg.finished:
@@ -622,10 +622,10 @@ class Scheduler(SchedulerIOMixin):
                 logger.warning_rank0(
                     f"Adjust max_tokens to {max_output_len} for request {msg.uid}."
                 )
-            if self.online_spec is not None:
+            if self.online_spec is not None or (self.spec is not None and self.config.speculative_mode == "three_level_gpu"):
                 params = msg.sampling_params
-                if (input_len > self.config.speculative_max_input_tokens
-                        or params.max_tokens > self.config.speculative_max_output_tokens
+                if ((self.config.speculative_max_input_tokens is not None and input_len > self.config.speculative_max_input_tokens)
+                        or (self.config.speculative_max_output_tokens is not None and params.max_tokens > self.config.speculative_max_output_tokens)
                         or not params.is_greedy or params.presence_penalty != 0
                         or params.frequency_penalty != 0):
                     self.send_result([ErrorReplyMsg(uid=msg.uid, error=
@@ -926,7 +926,7 @@ class Scheduler(SchedulerIOMixin):
             # so they can back the new token -- this is what bounds the per-request swa
             # footprint during decode. (no-op unless the model is SWA / paged swa pool.)
             self.cache_manager.maybe_free_swa_out_of_window(
-                batch.reqs, forward_iter=self._forward_iter)
+                batch.reqs, forward_iter=self._forward_iter, verify=batch.phase == "verify")
             for req in batch.reqs:
                 req.decode_batch_idx += 1
         else:
@@ -1014,11 +1014,15 @@ class Scheduler(SchedulerIOMixin):
         pending.clear()
         self.send_result([ErrorReplyMsg(uid=uid, error="request aborted") for uid in uids])
 
-    def _forward(self, forward_input: ForwardInput) -> ForwardOutput:
-        batch, sample_args, input_mapping, output_mapping = forward_input
+    def _bind_input(self, forward_input: ForwardInput) -> None:
+        batch, _, input_mapping, _ = forward_input
         batch.input_ids = self.token_pool[input_mapping]
         if self.toolcall_anchor_id is not None and not batch.is_prefill:
             self.cache_manager.snapshot_toolcall_anchor(batch.reqs)
+
+    def _forward(self, forward_input: ForwardInput) -> ForwardOutput:
+        self._bind_input(forward_input)
+        batch, sample_args, _, output_mapping = forward_input
         if batch.phase == "verify":
             return self.spec.verify_step(batch, sample_args)
         forward_output = self.engine.forward_batch(batch, sample_args)

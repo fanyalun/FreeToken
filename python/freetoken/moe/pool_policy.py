@@ -20,7 +20,7 @@ from freetoken.utils import init_logger
 
 logger = init_logger(__name__)
 
-SCOPES = ("unified", "per-layer")
+SCOPES = ("unified", "per-layer", "per-layer-buffered")
 
 
 @dataclass(frozen=True)
@@ -41,7 +41,9 @@ def group_layers(scope: str, layouts: list, slot_bytes: list[int]) -> list[list[
         for layer, layout in enumerate(layouts):
             groups.setdefault(layout, []).append(layer)
         pools = list(groups.values())
-    elif scope == "per-layer":
+    elif scope in ("per-layer", "per-layer-buffered"):
+        if scope == "per-layer-buffered" and len(set(layouts)) != 1:
+            raise ValueError("per-layer-buffered requires the same expert bank layout in every layer")
         pools = [[layer] for layer in range(len(layouts))]
     else:
         raise ValueError(f"unknown --moe-cache-scope {scope!r}; want one of {SCOPES}")
@@ -69,12 +71,18 @@ def pool_of_layer(pools: list[PoolSpec], num_layers: int) -> list[int]:
     return owner
 
 
-def split_slots(total: int, pools: list[PoolSpec], counts: torch.Tensor | None = None) -> list[int]:
-    """Slots per pool, each in [min_num_slots, max_num_slots], summing to ``total``.
+def split_slots(total: int, pools: list[PoolSpec], counts: torch.Tensor | None = None, *, buffer_slots: int = 0) -> list[int]:
+    """Private slots per pool after reserving any shared buffer from the total budget.
 
     With ``counts`` (per-layer expert use from ``resolve_profile``) the slots follow expert use, else the pools' layer counts.
     """
-    if len(pools) == 1:
+    if buffer_slots:
+        minimum = sum(p.min_num_slots for p in pools)
+        if total < buffer_slots + minimum:
+            raise ValueError(f"MoE cache of {total} slots cannot hold the {buffer_slots}-slot shared buffer "
+                             f"and the {minimum} required private slots")
+        total -= buffer_slots
+    if len(pools) == 1 and not buffer_slots:
         return [total]
     _check_budget(total, pools)
     return _split_equal(total, pools) if counts is None else _split_hot(total, pools, counts)

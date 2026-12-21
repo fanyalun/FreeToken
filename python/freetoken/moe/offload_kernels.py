@@ -48,15 +48,29 @@ def _hybrid_fetch_count(missing, fraction_q16, fallback, step, seed, ROUND: tl.c
 
 
 def ensure_experts(cache, layer_id: int, expert_ids: torch.Tensor) -> None:
-    """Make this layer's routed experts resident; rewrite ``expert_ids`` to slot ids.
+    """Plan a copy for each distinct miss and rewrite ``expert_ids`` to GEMM slot IDs.
 
-    Delegates to flashlib's slot cache. ``id_base`` maps this layer's expert ids into the
+    Pool-local routes use flashlib. Buffered routes may also address the shared bank prefix.
+    ``id_base`` maps this layer's expert ids into the
     flat ``layer * num_experts + expert`` space the cache indexes by, and maps
     ``src_indices`` back, so ``copy_missing`` still resolves against this layer's own host
     tensor. ``out_indices`` aliases the input, preserving the in-place rewrite every
     downstream GEMM depends on.
     """
     id_of_slot, usage = cache.pool_state(layer_id)
+    if cache._pending_buffered:
+        ids = expert_ids.contiguous()
+        _buffered_lru_kernel[(1,)](
+            ids, cache.slot_for_id[layer_id], id_of_slot, usage, cache.step,
+            cache.src_indices, cache.evict_slots, cache.num_indices,
+            cache.lru_stats[layer_id] if cache.collect_stats else None,
+            layer_id * cache.num_experts, cache.pool_bases[cache.pool_of_layer[layer_id]],
+            id_of_slot.numel(), ids.numel(), cache.num_experts,
+            max(2, triton.next_power_of_2(cache.num_experts)), min(1024, triton.next_power_of_2(ids.numel())),
+        )
+        if ids is not expert_ids:
+            expert_ids.copy_(ids)
+        return
     lru_ensure(
         expert_ids,
         cache.slot_for_id.view(-1),
@@ -70,6 +84,57 @@ def ensure_experts(cache, layer_id: int, expert_ids: torch.Tensor) -> None:
         stats=cache.lru_stats[layer_id] if cache.collect_stats else None,
         id_base=layer_id * cache.num_experts,
     )
+
+
+@triton.jit(do_not_specialize=["id_base", "pool_base", "pool_size", "num_routes"])
+def _buffered_lru_kernel(ids, slot_for_id, owners, usage, step_ptr, src, dst, count, stats,
+                         id_base, pool_base, pool_size, num_routes, E: tl.constexpr,
+                         BLOCK_E: tl.constexpr, BLOCK_R: tl.constexpr):
+    e = tl.arange(0, BLOCK_E)
+    r = tl.arange(0, BLOCK_R)
+    freq = tl.full((BLOCK_E,), 0, tl.int32)
+    for i in range(tl.cdiv(num_routes, BLOCK_R)):
+        pos = i * BLOCK_R + r
+        q = tl.load(ids + pos, pos < num_routes, other=-1)
+        freq += tl.histogram(q, BLOCK_E)
+    active = (e < E) & (freq > 0)
+    slot = tl.load(slot_for_id + e, e < E, other=-1)
+    hit = active & (slot >= 0)
+    miss = active & ~hit
+    rank = tl.cumsum(miss.to(tl.int32)) - 1
+    n_hit = tl.sum(hit.to(tl.int32), 0)
+    admit = miss & (rank < pool_size - n_hit)
+
+    # Keep every active hit. Pair ascending missing expert IDs with (oldest usage, lowest slot).
+    owner = tl.load(owners + e, e < pool_size, other=-1)
+    age = tl.load(usage + e, e < pool_size, other=0)
+    protected = (owner >= 0) & (tl.gather(freq, tl.maximum(owner - id_base, 0), 0) > 0)
+    keys = tl.where((e < pool_size) & ~protected, age * BLOCK_E + e, 0x7fffffffffffffff)
+    victims = (tl.sort(keys, descending=False) & (BLOCK_E - 1)).to(tl.int32)
+    victim = tl.gather(victims, tl.maximum(rank, 0), 0)
+    old = tl.gather(owner, victim, 0)
+    step = tl.load(step_ptr) + 1
+    tl.store(step_ptr, step)
+    tl.store(slot_for_id + old - id_base, -1, admit & (old >= 0))
+    tl.store(slot_for_id + e, victim, admit)
+    tl.store(owners + victim, id_base + e, admit)
+    local = tl.where(hit, slot, victim)
+    tl.store(usage + local, step, hit | admit)
+
+    # Scratch row e expires after this layer's GEMM. It never enters either ownership map.
+    physical = tl.where(hit | admit, pool_base + local, e)
+    tl.store(src + rank, e, miss)
+    tl.store(dst + rank, physical, miss)
+    n_miss = tl.sum(miss.to(tl.int32), 0)
+    tl.store(count, n_miss.to(tl.int64))
+    if stats is not None:
+        tl.store(stats, tl.load(stats) + n_hit + n_miss)
+        tl.store(stats + 1, tl.load(stats + 1) + n_miss)
+        tl.store(stats + 2, tl.load(stats + 2) + 1)
+    for i in range(tl.cdiv(num_routes, BLOCK_R)):
+        pos = i * BLOCK_R + r
+        q = tl.load(ids + pos, pos < num_routes, other=0)
+        tl.store(ids + pos, tl.gather(physical, q, 0), pos < num_routes)
 
 
 class HybridRoutes(NamedTuple):
@@ -136,12 +201,13 @@ def prefill_hit_compact(cache, layer_id: int) -> None:
 
 
 def materialize_layer(cache, layer_id: int) -> None:
-    if len(cache.pool_sizes) == 1:
+    if not cache.buffer_slots and len(cache.pool_sizes) == 1:
         _materialize_layer_gpu(cache, layer_id)
         return
     # staging buffer 0 may overlap several pools, so it only holds the layer for this forward and registers nothing
     E = cache.num_experts
-    cache._invalidate_prefill_buffer(0, layer_id)
+    if not cache.buffer_slots:
+        cache._invalidate_prefill_buffer(0, layer_id)
     rows = torch.arange(E, dtype=torch.int32, device=cache.device)
     cache.evict_slots[:E].copy_(rows)
     cache.src_indices[:E].copy_(rows)

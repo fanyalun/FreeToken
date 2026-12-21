@@ -802,7 +802,8 @@ def parse_args(
         help=(
             "How MoE layers share the GPU expert slot cache: unified = one LRU pool per expert quant "
             "(all layers when they share one quant format); per-layer = each layer has its own pool. "
-            "Pools are sized by --moe-cache-split."
+            "per-layer-buffered keeps private pools and reserves two shared layers for overlapped prefill, or one for serial prefill. "
+            "The remaining slots are sized by --moe-cache-split."
         ),
     )
     parser.add_argument(
@@ -811,7 +812,7 @@ def parse_args(
         default=ServerArgs.moe_cache_split,
         help=(
             "How pools share the slots: equal (by layer count), or profile:<path> = by expert use from a "
-            "profile file. With --moe-strategy offload, a pool smaller than the expert count limits the "
+            "profile file. With unbuffered GPU offload, a pool smaller than the expert count limits the "
             "decode batch to its slots / top_k."
         ),
     )
@@ -942,11 +943,11 @@ def parse_args(
     )
 
     parser.add_argument("--speculative-mode", choices=["three_level_gpu"], default=ServerArgs.speculative_mode,
-                        help="Native three-level MTP decoding with online request scheduling.")
+                        help="GPU Draft, reduced-expert Pre-Verify and full-target Verify. Gemma 4 MTP and Qwen3 MoE EAGLE3 require their matching external draft.")
     parser.add_argument("--speculative-depth", type=int, default=ServerArgs.speculative_depth,
                         help="Draft tokens per inner loop in three-level mode (default: 3).")
     parser.add_argument("--speculative-eagle-topk", type=int, default=ServerArgs.speculative_eagle_topk,
-                        help="MTP candidate expansion width (default: 2); set 1 for chain speculation.")
+                        help="Candidate expansion width. Native MTP defaults to 2. Gemma 4 and Qwen3 MoE assistants use 1.")
     parser.add_argument("--speculative-num-draft-tokens", type=int, default=ServerArgs.speculative_num_draft_tokens,
                         help="Tree node budget including the anchor; preverify_margin applies it to the whole provisional window.")
     parser.add_argument("--speculative-tree-strategy", choices=["draft", "preverify_margin"],
@@ -961,14 +962,22 @@ def parse_args(
                         help="Override online three-level chain graph widths; default only the maximum width of each stage. preverify_margin trees capture only their maximum node budget.")
     parser.add_argument("--speculative-max-loops", type=int, default=ServerArgs.speculative_max_loops,
                         help="Maximum inner loops before Full Verify; mixed prefill/decode verifies immediately.")
+    parser.add_argument("--speculative-prompt-lookup", type=int, default=ServerArgs.speculative_prompt_lookup,
+                        help="Native three-level BS1 chain: suffix length for proposing repeated text to Full Verify (0 disables).")
+    parser.add_argument("--speculative-routed-prefill", type=int, default=ServerArgs.speculative_routed_prefill,
+                        help="Native three-level BS1 chain: maximum prefill rows for copying only routed experts (0 disables).")
+    parser.add_argument("--speculative-seed-experts", action="store_true", default=ServerArgs.speculative_seed_experts,
+                        help="Populate an empty per-layer decode cache from the prompt's most frequent expert routes.")
     parser.add_argument("--speculative-preverify-policy", choices=["fixed_topk", "modes", "cache_prior", "moe_spec"],
                         default=ServerArgs.speculative_preverify_policy,
                         help="Expert routing policy for three-level Pre-Verify.")
     parser.add_argument("--speculative-preverify-top-h", type=int, choices=range(9),
                         default=ServerArgs.speculative_preverify_top_h,
                         help="Fixed Pre-Verify routes retained per token, plus ready cache hits.")
+    parser.add_argument("--speculative-prefetch", action=argparse.BooleanOptionalAction, default=ServerArgs.speculative_prefetch,
+                        help="Enable budgeted expert prefetch during GPU three-level decoding.")
     parser.add_argument("--speculative-prefetch-top-k", type=int, default=ServerArgs.speculative_prefetch_top_k,
-                        help="Expert prefetch candidates per token. GPU Draft chains and trees default to 4 and support at most 4.")
+                        help="Native router ranks eligible for prefetch. Buffered Gemma defaults to 3 and native Qwen chains to 4.")
     parser.add_argument("--speculative-prefetch-cutoff", type=int, default=ServerArgs.speculative_prefetch_cutoff,
                         help="MoE layers eligible for prefetch before Full Verify. Full Verify prefetches the remaining layers.")
     parser.add_argument("--speculative-preverify-replacement", choices=["zero", "identity"],
@@ -1003,8 +1012,8 @@ def parse_args(
         type=str,
         default=ServerArgs.speculative_algorithm,
         help=(
-            "Speculative decoding with this draft method (mtp: the checkpoint's own MTP layers; dflash: a DFlash 2 draft "
-            "checkpoint from --speculative-draft-model-path). Off by default."
+            "Draft method. mtp uses native MTP layers or a Gemma 4 assistant. eagle3 uses a Qwen3 MoE EAGLE3 draft. "
+            "dflash uses a DFlash 2 draft. Pass separate checkpoints with --speculative-draft-model-path."
         ),
     )
 
@@ -1021,7 +1030,7 @@ def parse_args(
         "--spec-draft-model",
         type=str,
         default=ServerArgs.speculative_draft_model_path,
-        help="Draft weights; by default they come from the target checkpoint. Required for dflash, which reads a separate draft checkpoint.",
+        help="Draft weights. Required for Gemma 4 MTP, Qwen3 MoE EAGLE3 and DFlash 2.",
     )
 
     parser.add_argument(

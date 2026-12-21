@@ -1,0 +1,245 @@
+"""Measure one offline continuous queue. See docs/speculative_execution.md."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import time
+from dataclasses import asdict
+from pathlib import Path
+from unittest.mock import patch
+
+from freetoken.trispec import METHODS, PREFETCH, PREFILL, TASKS, Profile
+
+
+def arguments():
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    p.add_argument("--model", choices=("q36", "g4"), required=True)
+    p.add_argument("--target", type=Path)
+    p.add_argument("--assistant", type=Path, help="Gemma 4 assistant for speculative methods")
+    p.add_argument("--inputs", type=Path, help="JSON mapping task names to arrays of prompt token IDs")
+    p.add_argument("--output", type=Path, help="New JSON result file")
+    p.add_argument("--dry-run", action="store_true", help="Print the resolved profile without loading weights")
+    p.add_argument("--task", choices=TASKS, default="mtbench")
+    p.add_argument("--bs", type=int, choices=PREFILL, default=8)
+    p.add_argument("--method", choices=METHODS, default="tri")
+    p.add_argument("--limit", type=int, default=64, help="First N prompts from the task")
+    p.add_argument("--max-tokens", type=int, default=256)
+    p.add_argument("--prefetch", choices=PREFETCH, help="TriSpec defaults to priority at BS1/2, direct at BS4/8")
+    p.add_argument("--adaptive-rounds", action=argparse.BooleanOptionalAction)
+    p.add_argument("--share-prefill", action=argparse.BooleanOptionalAction)
+    p.add_argument("--defer-prefill", action=argparse.BooleanOptionalAction)
+    args = p.parse_args()
+    if args.limit < 1 or not 1 <= args.max_tokens <= 256:
+        p.error("expected a positive prompt count and 1..256 output tokens")
+    if not args.dry_run and not (args.target and args.inputs and args.output):
+        p.error("running requires --target, --inputs and --output")
+    try:
+        profile = Profile(args.model, args.task, args.bs, args.method, args.prefetch,
+                          args.adaptive_rounds, args.share_prefill, args.defer_prefill)
+        assistant = args.assistant
+        if args.dry_run and profile.model == "g4" and profile.method != "ar" and not assistant:
+            assistant = "<assistant>"
+        options = profile.engine_options(assistant)
+    except ValueError as exc:
+        p.error(str(exc))
+    return args, profile, options
+
+
+def digest(file):
+    return hashlib.sha256(file.read_bytes()).hexdigest()
+
+
+def reset_queue(cache, ctrl):
+    cache.reset()
+    cache.reset_stats()
+    if ctrl is not None:
+        ctrl.reset_request_metrics()
+        for name in ("heat", "heat_history", "gap_cursor", "unused_prefetch"):
+            tensor = getattr(ctrl, name, None)
+            if tensor is not None:
+                tensor.zero_()
+        ctrl.heat_index = 0
+    prompt = cache.trispec_prefill
+    prompt.prompt_counts.zero_()
+    prompt.prompt_layers = 0
+
+
+def target_replays(runtime):
+    if runtime is None:
+        return {}
+    runner = runtime.runner
+    if hasattr(runtime, "coordinator"):
+        return {key: runner.graph_replays.get(key, 0) for key in ("preverify", "verify")}
+    counts = dict(preverify=0, verify=0, joint=0)
+    for key, graph in runner._gemma_graphs.items():
+        stage = "joint" if key[-1] == "joint" else "verify" if key[0] else "preverify"
+        counts[stage] += graph.replays
+    return counts
+
+
+def metrics(cache, ctrl, profile, windows):
+    from flashlib.kernels.slot_cache import Stat
+
+    prompt = cache.trispec_prefill
+    cold, local = prompt.prompt_counts.tolist()
+    size = sum(bank[0].numel() * bank.element_size() for _, bank in cache.banks)
+    if not prompt.prompt_layers or prompt.prompt_layers % cache.num_layers or not cold + local:
+        raise RuntimeError("Incomplete routed prompt transfers")
+    if ctrl is None:
+        misses = cache.lru_stats[:, Stat.MISS].tolist()
+        result = dict(misses=misses, logical_total_bytes=sum(misses) * size)
+    else:
+        result = ctrl.request_metrics()
+        rows = sum(sum(w["proposed"]) + len(w["old"]) for w in windows)
+        if not (result["verify_native_routes"] == result["verify_retained_routes"] == rows * 8 * cache.num_layers):
+            raise RuntimeError("Missing native Full routes")
+        if profile.method != "tri" and (result["preverify_native_routes"] or
+                any(max(w["proposed"]) > profile.depth for w in windows)):
+            raise RuntimeError("Two-level baseline used Pre or exceeded its depth")
+        if profile.prefetch == "off" and result["prefetch_loads"]:
+            raise RuntimeError("Unexpected speculative transfer with prefetch off")
+        if profile.method == "tri":
+            joint = sum(w["shared"] for w in windows)
+            if result["shared_layers"] != joint * cache.num_layers or (joint and not profile.share_prefill):
+                raise RuntimeError("Joint Full accounting mismatch")
+        if profile.prefetch in ("priority", "staged"):
+            used = sum(result[f"stage_{p}_used"] for p in ("pre", "gap", "verify"))
+            expired = result["stage_expired"] + result["stage_flush"] + result["stage_remaining"]
+            consumed = result["buffered_prefetch_first_used_pre"] + result["buffered_prefetch_first_used_full"]
+            if result["invalid_stage"] or used != consumed or used + expired != result["prefetch_loads"]:
+                raise RuntimeError("Staged copy accounting mismatch")
+    result.update(routed_prefill_layers=prompt.prompt_layers, routed_prefill_loads=cold,
+                  routed_prefill_hits=local, routed_prefill_bytes=cold * size)
+    return result
+
+
+def measure(llm, profile, prompts, max_tokens):
+    import torch
+    import triton
+    from freetoken.core import SamplingParams
+
+    windows, timings = [], {}
+    cache = llm.engine.moe_offload_cache
+    ctrl = profile.install(llm, windows.append)
+    llm.status_reporter.moe_stats = None
+    send = llm.send_result
+
+    def record(messages):
+        for msg in messages:
+            if getattr(msg, "timings", None):
+                timings[msg.uid] = msg.timings
+        send(messages)
+
+    llm.send_result = record
+    stream = llm.stream if ctrl is None else llm.engine.stream
+
+    def generate(batch, params):
+        windows.clear()
+        timings.clear()
+        reset_queue(cache, ctrl)
+        torch.cuda.synchronize()
+        start = time.perf_counter()
+        with torch.cuda.stream(stream):
+            result = llm.generate(batch, params)
+        torch.cuda.synchronize()
+        return result, time.perf_counter() - start
+
+    # Exercise shrinking batches and refills ahead of measurement. A new
+    # capture or specialization makes the entire attempt another warmup.
+    warm = prompts[:min(16, profile.bs * 2 + 2)]
+    lengths = (6, 11, 14, 18, 20, 24, 27, 32, 17, 21, 23, 26, 32, 42, 44, 52)
+    generate(warm, [SamplingParams(max_tokens=n, ignore_eos=True) for n in lengths[:len(warm)]])
+    compiled, captures, excluded = [], [], []
+    begin = torch.cuda.CUDAGraph.capture_begin
+
+    def capture(*args, **kwargs):
+        captures.append(1)
+        return begin(*args, **kwargs)
+
+    def listen(**event):
+        if not event["cache_hit"]:
+            compiled.append(event["src"].name)
+
+    with patch.object(torch.cuda.CUDAGraph, "capture_begin", capture), \
+            patch.object(triton.knobs.compilation, "listener", listen):
+        for _ in range(6):
+            compiled.clear()
+            captures.clear()
+            initial = target_replays(llm.online_spec)
+            outputs, wall = generate(prompts, SamplingParams(max_tokens=max_tokens))
+            if not compiled and not captures:
+                break
+            excluded.append(dict(compiled=list(compiled), captures=len(captures)))
+            print("Excluded warmup", excluded[-1], flush=True)
+        else:
+            raise RuntimeError("No measurement free of JIT and graph capture")
+    llm.cache_manager.check_integrity()
+    if (llm.table_manager.available_size != profile.bs or llm.decode_manager.runnable
+            or llm.prefill_manager.runnable or getattr(ctrl, "active", False)):
+        raise RuntimeError("Queue did not drain")
+    tokens = [r["token_ids"] for r in outputs]
+    if set(timings) != set(range(len(prompts))) or any(len(row) > max_tokens for row in tokens):
+        raise RuntimeError("Incomplete request accounting")
+    counts = metrics(cache, ctrl, profile, windows)
+    replays = {k: v - initial[k] for k, v in target_replays(llm.online_spec).items()}
+    if ctrl is not None:
+        joint = sum(w.get("shared", False) for w in windows)
+        expected = dict(preverify=sum(max(w.get("rounds", [0])) for w in windows),
+                        verify=len(windows) - joint)
+        if profile.model == "g4":
+            expected["joint"] = joint
+        if replays != expected:
+            raise RuntimeError(f"Target graph replays {replays} differ from scheduled calls {expected}")
+    total = sum(map(len, tokens))
+    after_first = sum(max(0, len(row) - 1) for row in tokens)
+    return dict(tokens=tokens, stats=[timings[i] for i in range(len(prompts))],
+                windows=windows, metrics=counts, target_replays=replays, excluded=excluded, wall_seconds=wall,
+                tokens_per_second=total / wall, visible_tokens=total,
+                tpot_ms=sum(t["predicted_ms"] for t in timings.values()) / after_first if after_first else None)
+
+
+def main():
+    args, profile, options = arguments()
+    meta = dict(profile=asdict(profile), depth=profile.depth, margin=profile.margin, p_min=profile.p_min,
+                slots=profile.slots, engine_options=options, limit=args.limit, max_tokens=args.max_tokens,
+                rounds=3 if profile.method == "tri" else int(profile.method != "ar"),
+                dtype="bfloat16", temperature=0, ignore_eos=False, target=str(args.target) if args.target else None)
+    print(json.dumps(meta, indent=2), flush=True)
+    if args.dry_run:
+        return
+    if args.output.exists():
+        raise FileExistsError(args.output)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    prompts = json.loads(args.inputs.read_bytes())[profile.task][:args.limit]
+    if len(prompts) != args.limit or any(not isinstance(row, list) or not 1 <= len(row) <= 450
+                                         or any(type(t) is not int or t < 0 for t in row) for row in prompts):
+        raise ValueError("Expected the requested number of pretokenized prompts, each 1..450 tokens")
+    import torch
+    import triton
+    import freetoken
+    from freetoken.llm import LLM
+    from freetoken.mm.config import ENCODER_KINDS, MultimodalConfig
+
+    root = Path(freetoken.__file__).parent
+    meta.update(torch=torch.__version__, triton=triton.__version__,
+                inputs_sha256=digest(args.inputs), target_config_sha256=digest(args.target / "config.json"),
+                script_sha256=digest(Path(__file__)),
+                source={str(p.relative_to(root)): digest(p) for p in sorted(root.rglob("*.py"))})
+    if args.assistant:
+        meta["assistant_config_sha256"] = digest(args.assistant / "config.json")
+    llm = LLM(str(args.target), dtype=torch.bfloat16,
+              mm=MultimodalConfig(disabled_encoders=frozenset(ENCODER_KINDS)), **options)
+    try:
+        with torch.inference_mode(), torch.cuda.stream(llm.engine.stream):
+            meta["gpu"] = torch.cuda.get_device_name()
+            result = measure(llm, profile, prompts, args.max_tokens)
+        with args.output.open("x") as file:
+            json.dump(dict(meta=meta, inputs=prompts, **result), file)
+        print(args.output, result["visible_tokens"], "tokens", result["tokens_per_second"], "tok/s")
+    finally:
+        llm.shutdown()
+
+
+if __name__ == "__main__":
+    main()

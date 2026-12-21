@@ -2,7 +2,7 @@ import os
 from typing import TYPE_CHECKING, Iterator, Tuple
 
 import torch
-from freetoken.core import get_global_ctx
+from freetoken.core import get_active_batch, get_global_ctx
 from freetoken.distributed import DistributedCommunicator, get_tp_info
 from freetoken.moe import is_offload_moe_strategy
 from freetoken.moe.fused import fused_topk
@@ -257,8 +257,8 @@ class OffloadMoELayer(MoELayer):
     # ------------------------------------------------------------------
     # Data movement -- one decision tree for every quant format (the banks
     # registry makes the cache machinery bank-count agnostic). Decode loads
-    # on demand; prefill streams whole layers, double-buffered when overlap
-    # is enabled. The kernels only ever see bank views plus row indices;
+    # on demand. Prefill uses whole layers or a model-supplied routed stage.
+    # The kernels only ever see bank views plus row indices;
     # which kernel runs is decided afterwards, in ``_expert_gemm``.
     # ------------------------------------------------------------------
 
@@ -283,6 +283,15 @@ class OffloadMoELayer(MoELayer):
         cache = self.offload_cache
         assert cache is not None
         speculative = getattr(cache, "speculative_controller", None)
+        if speculative is None and (h := getattr(get_active_batch(), "preverify_top_h", None)) is not None:
+            # Gemma returns routes in router rank order, then applies its learned expert scales.
+            ranked = (topk_ids[:, :h] if router_logits is None else
+                      topk_ids.gather(1, router_logits.gather(1, topk_ids.long()).topk(h).indices))
+            keep = (topk_ids.unsqueeze(-1) == ranked.unsqueeze(1)).any(-1)
+            keep |= cache.slot_for_id[self.layer_id, topk_ids.long()] >= 0
+            topk_weights = topk_weights.masked_fill(~keep, 0)
+            # Ensure/GEMM take valid IDs. Reuse a protected ID for each zero-weight omission.
+            topk_ids = torch.where(keep, topk_ids, ranked[:, :1])
         if speculative is not None:
             if getattr(speculative, "moe_spec_active", False):
                 if router_logits is None:
@@ -307,7 +316,7 @@ class OffloadMoELayer(MoELayer):
             hidden_states,
             topk_weights,
             topk_ids,
-            views=cache.pool_bank_views(self.layer_id),
+            views=cache.decode_bank_views(self.layer_id),
             n=None,
             alphas=cache.alphas_for_slots(self.layer_id),
             is_prefill=False,
@@ -361,6 +370,19 @@ class OffloadMoELayer(MoELayer):
             return gpu_routed + cpu_routed_early
         return executor.decode_sync(pending, add_to=gpu_routed)
 
+    def staged_prefill(self, hidden, weights, ids, hits, views):
+        """Finish a routed prompt after the shared MLP and weight copies join."""
+        cache = self.offload_cache
+        out = self._expert_gemm(cache, hidden, weights, ids, views=views, n=self.num_experts,
+                                alphas=cache.alphas_for_layer(self.layer_id), is_prefill=True)
+        batch = get_active_batch()
+        if getattr(batch, "seed_experts", False):
+            cache.seed_empty_pool(self.layer_id, hits, views)
+        shared = getattr(batch, "shared_layer", None)
+        if shared is not None:
+            shared.stage(self, views, hits)
+        return self._maybe_all_reduce(out)
+
     def _prefill_routed(
         self,
         hidden_states: torch.Tensor,
@@ -385,7 +407,13 @@ class OffloadMoELayer(MoELayer):
                 alphas=cache.alphas_for_layer(self.layer_id),
                 is_prefill=True,
             )
-            cache.release_prefill_layer(self.layer_id)
+            if getattr(get_active_batch(), "seed_experts", False) and cache.buffer_slots:
+                cache.seed_empty_pool(self.layer_id, cache.prompt_frequencies(topk_ids), views)
+            shared = getattr(get_active_batch(), "shared_layer", None)
+            if shared is None:
+                cache.release_prefill_layer(self.layer_id)
+            else:
+                shared.stage(self, views)
             return out
         cache.materialize_layer(self.layer_id)
         cache.copy_missing()

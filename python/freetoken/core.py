@@ -219,6 +219,8 @@ class Batch:
     speculative_valid_rows: torch.Tensor | None = field(default=None, init=False)
     speculative_reference_math: bool = field(default=False, init=False)
     three_level_runtime: bool = field(default=False, init=False)
+    preverify_top_h: int | None = field(default=None, init=False)
+    speculative_draft_counts: list[int] | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
         if self.rows_per_req is None and self.phase == "decode":

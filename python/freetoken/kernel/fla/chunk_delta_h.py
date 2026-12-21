@@ -304,6 +304,7 @@ def chunk_gated_delta_rule_fwd_h(
     cu_seqlens: Optional[torch.LongTensor] = None,
     chunk_indices: Optional[torch.LongTensor] = None,
     inplace_update: bool = True,
+    workspace=None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     B, T, Hg, K, V = *k.shape, u.shape[-1]
     H = u.shape[-2]
@@ -322,9 +323,11 @@ def chunk_gated_delta_rule_fwd_h(
         )
     assert K <= 256, "current kernel does not support head dimension larger than 256."
 
-    h = k.new_empty(B, NT, H, V, K)
-
-    v_new = torch.empty_like(u) if save_new_value else None
+    if workspace is None:
+        h = k.new_empty(B, NT, H, V, K)
+        v_new = torch.empty_like(u) if save_new_value else None
+    else:
+        h, v_new = workspace[0].view(B, NT, H, V, K), workspace[1].view_as(u)
 
     def grid(meta):
         return (triton.cdiv(V, meta["BV"]), N * H)

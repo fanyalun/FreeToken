@@ -260,7 +260,7 @@ def test_preverify_mtp_graph_packs_edges_from_distinct_requests_without_kv_colli
         engine = SimpleNamespace(ctx=ctx, device=device, dtype=torch.float32, stream=torch.cuda.current_stream(),
             page_table=table, kv_cache=kv, num_pages=pages, dummy_req=reqs[-1],
             config=SimpleNamespace(max_running_req=4, speculative_num_draft_tokens=4,
-                speculative_reference_math=False, model_config=SimpleNamespace(hidden_size=1)),
+                speculative_reference_math=False, model_config=SimpleNamespace(hidden_size=1, model_is_mrope=False)),
             model=SimpleNamespace(forward_host_ctx=lambda *args: nullcontext()))
 
         def forward(ids, hidden):

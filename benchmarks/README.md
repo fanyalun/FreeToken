@@ -3,6 +3,10 @@
 Run from the repo root with `PYTHONPATH=python:.`, pinned to one GPU
 (`CUDA_VISIBLE_DEVICES=0`). Each script's `--help` / docstring has the details.
 
+**`bench_trispec.py`** runs the [Qwen3.6 and Gemma 4 offline study](../docs/speculative_execution.md#offline-continuous-trispec-with-shared-prefill).
+Preview the main configuration with `python benchmarks/bench_trispec.py --model q36 --dry-run`.
+Use `--method ar|fixed|adaptive` for the three baselines.
+
 **`bench_decode_moe.py`** — bs=1 decode tok/s of a served MoE model. Spawns `ft serve`
 per backend and times token arrivals over streamed `/v1/chat/completions`, so numbers
 include the full serving path. AIME-25 prompt, checkpoint-recommended sampling.

@@ -1,4 +1,8 @@
-# GPU three-level MTP decoding
+# GPU three-level speculative decoding
+
+For the Qwen3.6 and Gemma 4 performance study, use the
+[offline continuous benchmark](#offline-continuous-trispec-with-shared-prefill).
+The server examples below use separate defaults.
 
 This downstream branch ports the GPU three-level runtime onto FreeToken
 `v0.2.2` (`5a73685b1a836f523c692c77b70152c01698ed8e`) and includes the complete
@@ -17,7 +21,318 @@ of three-level decoding.
 
 ## Supported execution scope
 
-### Tree MTP
+### Gemma 4 MTP and Qwen3 MoE EAGLE3
+
+| Target | Two-level draft method | Matching assistant |
+| --- | --- | --- |
+| `google/gemma-4-26B-A4B-it` | `mtp` | [google/gemma-4-26B-A4B-it-assistant](https://huggingface.co/google/gemma-4-26B-A4B-it-assistant) |
+| `Qwen/Qwen3-30B-A3B` | `eagle3` | [AngelSlim/Qwen3-a3B_eagle3](https://huggingface.co/AngelSlim/Qwen3-a3B_eagle3) |
+
+Use the local target and draft directories or their HF IDs. For ordinary two-level
+decoding, choose the matching pair and run
+
+```sh
+ft serve --model "$TARGET" --speculative-algorithm "$METHOD" \
+    --speculative-draft-model-path "$DRAFT" --speculative-num-steps 3
+```
+
+For GPU three-level decoding with either pair, run
+
+```sh
+ft serve --model "$TARGET" --speculative-mode three_level_gpu \
+    --speculative-draft-model-path "$DRAFT" \
+    --moe-strategy offload --moe-cache-scope per-layer-buffered --moe-cache-split equal
+```
+
+The scheduler selects the draft method from the target architecture in three-level
+mode. Gemma's assistant reads the target's last hidden state and its global and
+sliding-window KV. EAGLE3 reads three Qwen decoder outputs and maps the draft
+vocabulary back to target token IDs. Both default to eager chains with TP1.
+Two-level decoding uses the target sampler. Three-level decoding requires BF16,
+page size 1 and greedy requests without penalties. Specify `temperature=0` in
+the request. Pre-Verify keeps the highest-ranked `top_h` experts and any routed
+expert already in the cache. Full Verify uses all native routes. With a buffered
+per-layer cache, Gemma prefetches from retained Pre-Verify rows by default.
+`--speculative-prefetch-top-k 3` uses the first three native router IDs, before
+Gemma applies its learned expert output scales. Copies can overlap the next
+assistant draft, Pre-Verify, and Full Verify. The Qwen3 EAGLE3 assistant has no
+explicit prefetch. Neither assistant needs a token map. Use `ft serve`, `LLM.generate`, or
+`Engine.generate_speculative` on a standalone engine. The standalone method
+uses the same paged scheduler and accepts token IDs, an output limit, EOS IDs,
+and an optional prefill chunk size.
+
+#### Gemma 4 continuous batching
+
+Set `--max-running-requests` to the number of live requests the KV pool can
+support. Gemma batches the assistant across requests with different prefix
+lengths. Each request reads its own last hidden state, full KV and most recent
+sliding-window KV. In three-level mode the scheduler batches Pre-Verify over
+the active requests and keeps a separate corrected prefix for each one.
+Full Verify checks all surviving requests together. The standalone
+`Engine.generate_speculative` API still accepts one request at a time.
+
+The scheduler polls between rounds. When a prefill chunk is admitted, it
+verifies the current candidates immediately, then runs prefill in a separate
+forward. A pending request that cannot fit yet leaves the current window
+running. Cancellation releases the uncommitted pages before the request's
+table row can be reused. Only Full Verify publishes decode tokens.
+
+For example, enable stage graphs with buffered prefetch and up to eight
+concurrent requests using
+
+```sh
+ft serve --model "$TARGET" --speculative-mode three_level_gpu \
+    --speculative-draft-model-path "$DRAFT" --max-running-requests 8 \
+    --moe-strategy offload --moe-cache-scope per-layer-buffered --moe-cache-split equal \
+    --attention-backend triton --speculative-graph full
+```
+
+Graphs are specialized by active batch size. Pre-Verify captures a separate
+first round with no prefix to prefetch. Each replay refreshes the page tables
+and routing mask for each request. The anchor and every actual Full Verify
+row use all native routes. One assistant graph runs the entire chain over
+a fixed KV snapshot per request. Batches containing prefixes beyond the
+assistant sliding window, shortened chains and ordered-embedding heads
+use batched eager drafting.
+The padded assistant attention and changed expert cache contents can alter
+drafts and subsequent greedy output in BF16. Graphs are captured on first
+use and released on pool rebuild. Warm each stage before measuring latency.
+Choose `--speculative-graph eager` for the same scheduling without graph capture.
+
+The default three-level window (depth 3, four loops, top-h 2) matched native
+greedy AR on all five Gemma requests and all four Qwen requests tested on a
+24 GiB RTX 3090 with BF16 weights and `per-layer-buffered` expert offload.
+Both sets included two concurrent requests sharing a prefix and a later radix
+cache hit. Gemma also generated eight tokens after a 1,088-token prompt,
+beyond its 1,024-token sliding window. In two-level mode and with a shorter
+three-level window (depth 2, two loops), one request per model diverged from
+default AR at its third generated token.
+
+For greedy output comparisons, run an AR control with the same prefill budget,
+cache settings and scheduling. Speculation uses the non-overlapping scheduler.
+Set `FREETOKEN_DISABLE_OVERLAP_SCHEDULING=1` on the AR control to match it.
+MoE prefill double buffering has a separate setting.
+On an RTX 3090, two concurrent Qwen requests with a shared prefix produced
+different third tokens for the second request under overlapped and
+non-overlapped AR. The first decode read different copies of the prefix KV,
+which had been prefilled at different chunk boundaries. The 4-row EAGLE3
+verify matched single-token target logits exactly on identical committed KV
+in this test. A 17-row verify used different BF16 attention and linear
+projection shapes and could select a different token even on identical KV.
+Gemma also showed shape-dependent logits. At widths 4, 7 and 17, changing
+later draft tokens left the earlier logits unchanged. Replaying its attention
+and linear projections with single-token decode shapes reproduced the AR
+logits at those positions. These modes do not guarantee bitwise parity across
+schedules or verify widths.
+
+### Offline continuous TriSpec with shared prefill
+
+[Profile](../python/freetoken/trispec.py) defines the paper configurations.
+[bench_trispec.py](../benchmarks/bench_trispec.py) runs one method and one queue
+per process. Both models use **absolute prefetch priority at BS1 and BS2**
+and **direct placement at BS4 and BS8**. The configured concurrency selects
+the policy once, before graph capture. An eight-slot queue draining to one
+active request keeps direct placement. Ordinary LLM and server defaults
+are unchanged.
+
+Run from the repository root with one GPU visible. Use the matching model's
+pretokenized input JSON, an object whose keys are `mtbench`, `gsm8k` and
+`humaneval`. Each value is an array of prompt token ID arrays in dataset order.
+Supply first-turn prompts with thinking disabled. Use a fresh output path.
+
+```bash
+export PYTHONPATH=python
+python benchmarks/bench_trispec.py --model q36 --dry-run
+python benchmarks/bench_trispec.py --model q36 --target "$QWEN" \
+    --inputs "$QWEN_INPUTS" --output "$OUT/q36-main.json"
+python benchmarks/bench_trispec.py --model g4 --target "$GEMMA" --assistant "$ASSISTANT" \
+    --inputs "$GEMMA_INPUTS" --output "$OUT/g4-main.json"
+```
+
+The default queue is `--task mtbench --bs 8 --limit 64 --max-tokens 256`.
+Use `--limit 16` for every arm of the BS8 ablation, including its control.
+Each queue uses BF16, TP1, greedy decoding, natural EOS, naive paged KV,
+768 positions per slot and a 24 GiB GPU budget. All methods use equally
+split per-layer caches, two shared buffers and demand-only routed prefill.
+AR can spend the memory freed by removing the draft on more experts.
+
+| Method | Qwen3.6-35B-A3B | Gemma 4 26B-A4B-it |
+| --- | --- | --- |
+| `--method tri` (default) | Native MTP, four drafts per round | Assistant, four drafts per round |
+| `--method ar` | Target only | Target only, omit `--assistant` |
+| `--method fixed` | Depth 2 / 5 / 12 | Depth 3 / 6 / 7 |
+| `--method adaptive` | Cap 5 / 5 / 12, stop drafting per request | Cap 3 / 6 / 7, mask low-confidence suffix |
+
+Depths follow MT-Bench, GSM8K and HumanEval order. The adaptive two-level
+policy keeps the longest prefix with top-10 normalized greedy probability
+at least 0.60 at every position. Both two-level methods use one raw draft
+chain followed by native Full verification. The Qwen engine reserves the
+same scratch for both methods, including a larger allocation for depth 12.
+The JSON records effective depth and rounds separately from constructor
+settings. AR and both two-level baselines retain immediate admission and
+separate prompt execution. All three exclude predictive expert prefetch.
+
+| Total expert slots including both buffers | BS1 | BS2 | BS4 | BS8 |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen AR | 2952 | 2960 | 2939 | 2898 |
+| Qwen two-level MT-Bench and GSM8K | 2552 | 2676 | 2625 | 2524 |
+| Qwen two-level HumanEval | 2552 | 2661 | 2596 | 2465 |
+| Qwen TriSpec | 2552 | 2669 | 2611 | 2496 |
+| Gemma AR | 1467 | 1422 | 1337 | 1115 |
+| Gemma two-level and TriSpec | 1396 | 1371 | 1283 | 1053 |
+| Prefill token budget for all methods | 384 | 768 | 1024 | 1536 |
+
+The profile pins the observed slot counts, including cases originally sized
+automatically. Every TriSpec variant keeps the same allocation, overlap
+and overflow reuse. Sparse Pre uses top-1 plus ready hits. Each request
+stops after at most three rounds or when the minimum retained logit margin
+is below 0.50. Full always uses native top-8. Disabling adaptive rounds
+sets the margin to zero and preserves EOS and length limits.
+
+| Comparison | Extra TriSpec flags |
+| --- | --- |
+| Main, selected by maximum concurrency | None |
+| Fixed rounds only | `--no-adaptive-rounds` |
+| No predictive transfers X | `--prefetch off` |
+| No prompt sharing | `--no-share-prefill` |
+| Immediate admission | `--no-defer-prefill` |
+| No joint scheduling | `--no-share-prefill --no-defer-prefill` |
+| Adaptive only C | `--prefetch off --no-share-prefill --no-defer-prefill` |
+| Fixed control A | `--no-adaptive-rounds --prefetch off --no-share-prefill --no-defer-prefill` |
+| Absolute priority in buffer B | `--prefetch priority` |
+| Direct placement D | `--prefetch direct` |
+| Dynamic competition in buffer B, H | `--prefetch staged` |
+
+Combine flags freely for TriSpec. The original BS8 ablations P, S and L
+use direct placement with no joint scheduling, immediate admission and
+no prompt sharing, respectively. The P label in that scheduling study is
+independent of the absolute-priority policy. Keep each policy in a fresh
+process. A change to prefetch alters captured operations. The constructor
+allocates a controller even for X, then `Profile.install` disables Pre,
+gap and Full predictions before capture. Use the resolved `profile` field
+to identify the active policy.
+
+Qwen uses four route hints and Gemma uses three. The limits are one per Pre
+layer with a prefix, eight across the gap (capacity nine), and one for the
+next ordinary Full layer.
+
+- `priority` and `staged` keep predictions in the second buffer alongside
+  archived overflow. Both take empty rows first, followed by redundant
+  copies of private experts. Absolute priority can then replace the lowest
+  ranked archived row regardless of score. Dynamic competition requires a
+  strict win on reference count and four-window heat, in that order. Both
+  protect unused predictions, preserve overflow reuse, and populate private
+  slots only on demand. Joint Full uses both buffers for prompt work and
+  skips prediction.
+- `direct` writes to private cache slots. Ready predictions can affect
+  sparse Pre visibility and generated tokens. Joint Full can also prefetch.
+  To reproduce the previous all-direct table, force `--prefetch direct` at
+  every batch size. Keep the earlier BS1/2 measurements labeled separately.
+
+The runner resets expert state between queues, warms up, discards attempts
+with new Triton compilations or CUDA Graph captures, then checks routed
+transfers and native Full coverage. Throughput includes prefill, scheduling,
+generation, detokenization and final synchronization. It excludes model
+loading and tokenization. The result contains per-request output IDs and
+timings, speculative windows, counters and source hashes. Run under an
+exclusive device reservation for performance comparisons.
+
+For direct use with an existing offline harness, install the resolved
+profile before the first call to `generate`.
+
+```python
+from freetoken.core import SamplingParams
+from freetoken.llm import LLM
+from freetoken.mm.config import ENCODER_KINDS, MultimodalConfig
+from freetoken.trispec import Profile
+
+profile = Profile("q36", task="gsm8k", bs=8)
+options = profile.engine_options()  # Pass the assistant path for speculative Gemma.
+llm = LLM(target_path, mm=MultimodalConfig(disabled_encoders=frozenset(ENCODER_KINDS)), **options)
+try:
+    ctrl = profile.install(llm)
+    outputs = llm.generate(prompts, SamplingParams(temperature=0.0, max_tokens=256))
+finally:
+    llm.shutdown()
+```
+
+#### Low-level scheduling controls
+
+The lower-level `freetoken.engine.trispec.enable_trispec` returns live controls
+for a manually configured engine. Use it only if skipping `Profile.install`.
+
+Submit more prompts than active slots in a single call to exercise refill.
+The scheduler always admits immediately when no decode requests remain.
+The `defer_prefill` option controls when a queued chunk can join active work.
+
+- With `defer_prefill=False`, the scheduler checks for admissible chunks between
+  Draft/Pre rounds. Admission closes the window early. A free slot just
+  after a Full can trigger another Full with only the survivors' anchors.
+- By default (`defer_prefill=True`), existing requests finish
+  their normal adaptive rounds. Just before Full, the scheduler admits as
+  many waiting requests as the available slots, KV space and prefill budget
+  allow. Until then they remain queued without an early reservation. Slots
+  freed by this Full become available at the next admission opportunity.
+  Each subsequent chunk also waits for a Full while decode work remains.
+
+Both policies verify the pending anchors and all retained candidates,
+including rows that stopped extending earlier. With `share_prefill=True`,
+the admitted chunk and Full share expert weights within each layer. A new
+request joins decode only after its final chunk. Its loop count and those
+of the survivors start at zero. Deferral can increase the time to first
+token. To change the policy between idle generate calls, set
+`defer_prefill` on the live controls returned by `enable_trispec`.
+
+Both models route each prompt chunk before loading its experts. The default
+applies to initial batches, singleton arrivals and multi-request refills,
+independently of the Qwen-only `speculative_routed_prefill` length setting.
+Each layer deduplicates the selected expert IDs. Private hits are copied
+on device and cold weights come from pinned host memory. The two stages
+alternate by layer. Transfers overlap the current layer's shared MLP.
+To reproduce the complete-layer pipeline with next-layer lookahead, pass
+`routed_prefill=False` when enabling TriSpec.
+
+The two batches retain separate attention, KV and output processing.
+During a joint layer, Full uses private hits and reuses rows already loaded
+for the prompt. Missing Full routes are loaded separately. Direct mode can also
+prefetch during a joint Full. Full reads the physical slots after admission, including
+overflow, so a sparse prompt never limits the native Full routes. The next
+prompt layer starts after both consumers finish. Normal Draft/Pre and Full
+retain prefetch, second-buffer reuse, and ready/cold overlap. On Qwen the
+initial prompt can borrow idle verification scratch. On Gemma the assistant and target share a CUDA Graph pool when
+`speculative_graph="full"`. The generic decode graph runner can stay disabled.
+Ordinary Pre and Full replay complete target forwards. With routed prefill,
+a joint Full replays its decoder one layer at a time, after each prompt
+layer stages its experts. The first and last Full
+graphs include the embedding and the output head respectively. Prompt
+computation and admission remain eager for joint batches. The optional whole-layer
+streaming path uses eager joint verification. Use `speculative_graph="eager"`
+to leave target verification eager in this profile.
+
+For a two-level Gemma chain, set `speculative_max_loops=1`,
+`speculative_skip_last_preverify=True`, `speculative_prefetch=False`
+and `speculative_graph="full"` with the same buffered cache and Triton
+attention. Omit prefetch quota options and skip `enable_trispec`.
+This captures the assistant and Full, without a Pre stage or joint admission.
+
+With a naive cache and a context no longer than the sliding window, this
+graph mode bounds the per-request sliding-window reservation by the context
+plus the verify tail and padding. It preserves the configured context
+length and full KV page count. To compare the same expert capacity across
+modes, pin the expert slot count. Warm all active sizes including smaller
+batches during drain, later Pre rounds and any joint refills before timing.
+
+Set `share_prefill = False` on the live controls between calls to run separate Full and
+prefill passes with the same admission rules. The joint path can delay the
+next update to existing requests because they wait for the prompt pass.
+For window diagnostics supply `observe=events.append` to `enable_trispec`.
+For routed prefill, add `routed_prefill_bytes` to the controller's
+`request_metrics()["logical_total_bytes"]` for total logical expert host
+traffic. The latter includes Full-only transfers. `routed_prefill_hits` and
+`shared_cache_writes` count device copies. For complete-layer mode, account
+for every prompt layer once at its full payload instead.
+
+### Qwen3.5 / Qwen3.6 tree MTP
 
 Both ordinary two-level MTP and the three-level runtime accept
 `speculative_eagle_topk` and `speculative_num_draft_tokens`. Their meaning follows
@@ -298,7 +613,7 @@ capture behavior.
 | Setting | Default or rule |
 | --- | --- |
 | `speculative_depth` | 3 draft tokens per inner proposal; accepted range 1 through 8. |
-| `speculative_preverify_top_h` | 2. Fixed top-h adds ready hits. |
+| `speculative_preverify_top_h` | 1 for native Qwen with `per-layer-buffered`, otherwise 2. Fixed top-h adds ready hits. |
 | `speculative_max_loops` | 4 Draft/Pre-Verify rounds, unless EOS, cancellation or capacity ends the window earlier. |
 | `speculative_skip_last_preverify` | `False`; the last planned round keeps Pre-Verify. `True` explicitly restores the raw Draft tail. |
 | `speculative_submit_tokens` | 0 selects the loop/depth window bound. Depth 3 and four loops allow up to 17 Full Verify rows, including the anchor (16 rows when skipping the last Pre-Verify). |
@@ -353,7 +668,58 @@ MTP and three-level execution; intermediate execution widths are not scanned.
 The CPU probe retains the upstream direct executor timing, so GPU/CPU handshake
 and result merging are not included in its bandwidth estimate.
 
-GPU Draft chains and trees use the native top-four route for prefetch and cache
+Native Qwen with `moe_cache_scope="per-layer-buffered"` uses equal private
+pools with `moe_cache_split="equal"` and two shared prefill stages with
+`moe_prefill_overlap=True` and sufficient capacity. Each target forward
+deduplicates mandatory demand across requests. Full Verify runs the complete
+native route. Demand that exceeds private capacity uses the first shared stage
+for that layer's GEMM. Neither staging area holds persistent predictions.
+
+Optional copies use the highest four native router choices of retained
+Pre-Verify input rows. Requests sharing an expert contribute separate references
+to one copy. Within each layer, candidates are ordered by live reference count,
+then by frequency in the previous four committed Full Verify batches, then by
+best router rank and expert ID. Hotness counts committed inputs from all
+requests in each batch, including only the selected path for a tree.
+Private slots are filled first. At capacity the allocator prefers the lowest
+reference count, lowest hotness, then oldest use. A speculative replacement
+requires a strict improvement in reference count or, on a tie, hotness.
+Current demand and in-flight slots are protected. Layers share a gap budget
+round-robin. A two-level MTP request has no Pre-Verify route candidates.
+
+For a native Qwen draft chain with up to three inner rounds, run
+
+```sh
+ft serve --model "$TARGET" --speculative-mode three_level_gpu \
+    --speculative-eagle-topk 1 --speculative-depth 3 --speculative-max-loops 3 \
+    --moe-strategy offload --moe-cache-scope per-layer-buffered --moe-cache-split equal \
+    --speculative-preverify-top-h 1 --speculative-prefetch-top-k 4
+```
+
+For a single-request online Qwen3.5/3.6 MTP chain, the following options can
+be enabled independently. They default to off. Use `--speculative-eagle-topk 1`.
+
+* `--speculative-routed-prefill 384` loads only the distinct experts used by
+  each prefill chunk of at most 384 rows. The GPU copies weights from pinned
+  host memory into a shared stage while the compute stream runs the shared
+  expert. The routed GEMM waits for the copy. Larger chunks, multiple
+  requests, prefill hit D2D and unsupported kernels use ordinary prefill.
+* `--speculative-seed-experts` copies the most frequent prompt experts
+  from each shared stage into private decode slots before reuse. This applies
+  only to the first chunk starting from zero with an empty cache. A warm
+  cache is left intact. The changed hits can affect Pre-Verify and the
+  resulting draft. Both expert options require `per-layer-buffered` offload
+  and prefill overlap.
+* `--speculative-prompt-lookup 10` searches the last 4096 committed text
+  tokens for an earlier match of the final 10 tokens. At a fresh window,
+  the most recent match with at least six following tokens (or the remaining
+  candidate budget if smaller) proposes a continuation directly to Full
+  Verify. Full Verify still determines the accepted prefix, correction and
+  state updates. A miss follows the normal MTP and Pre-Verify path. This
+  is useful when the output repeats part of the prompt, such as a function
+  signature. It does not use other requests or rejected tokens.
+
+With the other GPU cache scopes, Draft chains and trees use the native top-four route for prefetch and cache
 protection. The first Pre-Verify assumes the first two input rows per request
 will be retained, counting the anchor. Later rounds queue the inputs retained by
 earlier Pre-Verify rounds. Each queue serves earlier MoE layers first, then
