@@ -179,6 +179,12 @@ class SpecRunner:
         if batch.speculative_draft_counts is None:
             self.begin_experts()
         try:
+            if self.config.speculative_algorithm == "specmoe":
+                from .gemma_online import _row_mask
+                self.experts.set_phase("verify")
+                batch.speculative_draft_counts = self.proposer.counts
+                batch.speculative_row_mask = _row_mask([n + 1 for n in self.proposer.counts],
+                                                       batch.rows_per_req, self.device)
             out = self._verify_step(batch, sample_args)
         except BaseException:
             self.experts.close(abort=True)
@@ -189,13 +195,18 @@ class SpecRunner:
     def on_commit(self, counts) -> None:
         if self.experts is not None:
             self.experts.check_error()
-            self.experts.commit_heat(counts, self.k + 1)
+            self.experts.commit_heat(counts, self._verify_width)
 
     def _verify_step(self, batch: Batch, sample_args: BatchSamplingArgs) -> SpecForwardOutput:
         engine = self.engine
         bs, width = batch.size, self.k + 1
         if self.config.speculative_mode == "three_level_gpu" and batch.speculative_draft_counts is None:
             self._preverify(batch)
+        if getattr(self.proposer, "evict", None) is not None:
+            from .gemma_online import narrow_verify
+            batch = narrow_verify(batch, engine.attn_backend)
+            width = batch.rows_per_req
+        self._verify_width = width
         # each request's rows read its pending token then its drafts
         drafts = batch.input_ids[: bs * width].view(bs, width)[:, 1:].to(torch.int64)
         proposal, self._proposal = self._proposal, None
@@ -214,7 +225,7 @@ class SpecRunner:
                 out, emitted = reject(logits, drafts, sample_args, engine.sampler)
             if batch.speculative_draft_counts is not None:
                 emitted = emitted.minimum(emitted.new_tensor(batch.speculative_draft_counts))
-        host = self._host[:bs]
+        host = self._host.flatten()[:bs * (width + 1)].view(bs, width + 1)
         host.copy_(torch.cat([out, emitted.unsqueeze(1)], dim=1), non_blocking=True)
         copy_done = torch.cuda.Event()
         copy_done.record(engine.stream)

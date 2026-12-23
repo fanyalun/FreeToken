@@ -99,7 +99,11 @@ class Qwen3_5MoE(BaseOP):
                 routed = layer.staged_prefill(hidden_states, weights, ids, hits, views)
                 return (routed + shared).view(num_tokens, hidden_dim)
         shared = self._shared(hidden_states)
-        routed = self.experts.forward(hidden_states=hidden_states, router_logits=router_logits)
+        draft = getattr(batch, "specmoe", None)
+        if draft is not None:
+            routed = draft.draft(self.experts, hidden_states, router_logits)
+        else:
+            routed = self.experts.forward(hidden_states=hidden_states, router_logits=router_logits)
         return (routed + shared).view(num_tokens, hidden_dim)
 
 

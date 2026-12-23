@@ -182,27 +182,84 @@ the accepted lengths and selects the next active requests on the host.
 | `--method ar` | Target only | Target only, omit `--assistant` |
 | `--method fixed` | Depth 2 / 5 / 12 | Depth 3 / 6 / 7 |
 | `--method adaptive` | Cap 5 / 5 / 12, stop drafting per request | Cap 3 / 6 / 7, mask low-confidence suffix |
+| `--method mtp-evict` | Qwen3.6 only, native MTP, cap 5 / 5 / 12 | Assistant, cap 3 / 6 / 7 |
+| `--method specmoe` | Qwen3.6 only, target only, 4 serial draws | Target only, 4 serial draws, omit `--assistant` |
 
 Depths follow MT-Bench, GSM8K and HumanEval order. The adaptive two-level
 policy keeps the longest prefix with top-10 normalized greedy probability
-at least 0.60 at every position. Both two-level methods use one raw draft
-chain followed by native Full verification. The Qwen engine reserves the
-same scratch for both methods, including a larger allocation for depth 12.
+at least 0.60 at every position. Every two-level method uses one draft
+chain followed by native Full verification. The Qwen MTP engine reserves
+extra scratch for depths above eight.
 The JSON records effective depth and rounds separately from constructor
-settings. AR and both two-level baselines retain immediate admission and
-separate prompt execution. All three exclude predictive expert prefetch.
+settings. AR and all two-level baselines use immediate admission, separate
+prompt execution and no predictive expert prefetch.
+
+```bash
+python benchmarks/bench_trispec.py --model q36 --method mtp-evict --bs 2 \
+    --target "$QWEN" --inputs "$QWEN_INPUTS" --output "$OUT/q36-evict.json"
+python benchmarks/bench_trispec.py --model g4 --method specmoe --bs 4 \
+    --target "$GEMMA" --inputs "$GEMMA_INPUTS" --output "$OUT/g4-specmoe.json"
+```
+
+**MTP-EVICT** adapts [EVICT, Eq. 10](https://aclanthology.org/2026.findings-emnlp.380.pdf#page=4)
+to a single draft chain. For each request, choose the prefix length `d`
+maximizing `(1 + sum(cumprod(p[:d]))) / C[b,d]`. Probabilities use the full
+draft vocabulary. The anchor alone is legal. The cost table uses live batch
+size `b`, including draining batches. Full runs at the longest selected
+width in the batch and masks shorter rows out of expert demand. This
+approximates mixed-width costs with homogeneous batches.
+
+The driver first measures whole decode steps at every live batch size and
+width, including drafting, Full and state repair. It uses up to 128 input
+tokens per calibration prompt from the supplied queue, cycling if needed.
+Warmup, JIT and graph capture are excluded. `--evict-samples` defaults to
+two clean samples per cell. For a held-out calibration, use a separate input
+file for the first run and pass its result as `--evict-costs FILE` on the
+evaluation run. In Python, pass
+`profile.install(llm, evict=Evict(profile.bs, profile.depth, costs_ms))`
+with `Evict` from `freetoken.spec.evict`. The result field `evict.costs_ms`
+has one row per live batch size starting at one and columns `0..depth`.
+
+**SpecMoE** adapts the serial self-draft in [Bang et al., Sec. III](https://arxiv.org/pdf/2604.10152#page=6).
+The first routed prefill seeds eight hot experts per layer. After each Full
+pass, HotTemporal refreshes these eight from the frequencies of all valid
+rows, including rejected suffixes. Hot overflow rows are copied on device
+before the next layer reuses the buffer.
+
+The default `--specmoe-pool resident` is a variant. Each draft row selects
+the router's top eight among all valid experts in that layer's private
+cache. The candidate count varies with occupancy. Use `--specmoe-pool hot`
+for the fixed N=K=8 subset. Both paths renormalize scores over the chosen
+eight and apply Gemma's expert scale after softmax. Drafting runs eagerly
+with the target weights and needs no host loads, affinity table, MTP head
+or sparse Pre phase. Full retains the unrestricted target router.
+
+SpecMoE accepts `--draft-depth` from 1 to 16 (default 4). MTP-EVICT
+accepts 1 to 12 for Qwen and 1 to 8 for Gemma. Both methods support
+`--bs 1|2|4|8`. Greedy Full evaluates the original top-8 target.
+Only the matching prefix and one target correction or bonus can be
+committed, subject to EOS and remaining length. Full overwrites provisional
+KV, rejected rows are released, and Qwen self-drafting uses private GDN
+state. Different batch shapes can change BF16 argmaxes near ties.
 
 The original 24 GiB Qwen3.6 and Gemma profiles keep these fixed allocations.
 
 | Total expert slots including both buffers | BS1 | BS2 | BS4 | BS8 |
 | --- | ---: | ---: | ---: | ---: |
 | Qwen AR | 2952 | 2960 | 2939 | 2898 |
-| Qwen two-level MT-Bench and GSM8K | 2552 | 2676 | 2625 | 2524 |
-| Qwen two-level HumanEval | 2552 | 2661 | 2596 | 2465 |
+| Qwen Fixed / Adaptive / SpecMoE depth up to 8 | 2552 | 2676 | 2625 | 2524 |
+| Qwen Fixed / Adaptive / SpecMoE depth above 8 | 2552 | 2661 | 2596 | 2465 |
+| Qwen MTP-EVICT depth 5 | 2552 | 2676 | 2625 | 2380 |
+| Qwen MTP-EVICT depth 12 | 2552 | 2649 | 2428 | 1985 |
 | Qwen TriSpec | 2552 | 2669 | 2611 | 2496 |
 | Gemma AR | 1467 | 1422 | 1337 | 1115 |
 | Gemma two-level and TriSpec | 1396 | 1371 | 1283 | 1053 |
 | Prefill token budget for all methods | 384 | 768 | 1024 | 1536 |
+
+For Qwen MTP-EVICT, each extra live-batch and width combination above
+24 needs room for Full and reconcile graphs. The 24 GiB profile sets
+aside six 6 MiB expert slots per extra combination. The two staging
+buffers remain intact and each layer still gets an equal share.
 
 The 24 GiB profiles pin observed slot counts, including cases originally sized
 automatically. Every TriSpec variant keeps the same allocation policy, overlap
@@ -318,7 +375,7 @@ from freetoken.mm.config import ENCODER_KINDS, MultimodalConfig
 from freetoken.trispec import Profile
 
 profile = Profile("q36", task="gsm8k", bs=8)
-options = profile.engine_options()  # Pass the assistant path for speculative Gemma.
+options = profile.engine_options()  # Pass the assistant path for Gemma MTP.
 llm = LLM(target_path, mm=MultimodalConfig(disabled_encoders=frozenset(ENCODER_KINDS)), **options)
 try:
     ctrl = profile.install(llm)

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 TASKS = ("mtbench", "gsm8k", "humaneval")
 MODELS = ("q36", "q35_122b_fp8", "g4")
 PREFILL = {1: 384, 2: 768, 4: 1024, 8: 1536, 16: 3072}
-METHODS = ("tri", "ar", "fixed", "adaptive")
+METHODS = ("tri", "ar", "fixed", "adaptive", "mtp-evict", "specmoe")
 PREFETCH = ("priority", "direct", "staged", "off")
 
 
@@ -35,12 +35,28 @@ class Profile:
     defer_prefill: bool | None = None
     gpu_budget_gib: int | None = None
     prefetch_limits: tuple[int, int, int, int] | None = None
+    draft_depth: int | None = None
+    specmoe_pool: str | None = None
 
     def __post_init__(self):
         if self.model not in MODELS or self.task not in TASKS or self.method not in METHODS:
             raise ValueError("Unknown model, task or method")
         if type(self.bs) is not int or self.bs not in PREFILL or (self.bs == 16 and self.model != "q35_122b_fp8"):
             raise ValueError("Expected BS 1, 2, 4, 8 or (122B FP8 only) 16")
+        if self.model == "q35_122b_fp8" and self.method in ("mtp-evict", "specmoe"):
+            raise ValueError("MTP-EVICT and SpecMoE require a BF16 q36 or g4 profile")
+        if self.method == "specmoe":
+            if self.specmoe_pool is None:
+                object.__setattr__(self, "specmoe_pool", "resident")
+            elif self.specmoe_pool not in ("resident", "hot"):
+                raise ValueError("SpecMoE pool must be resident or hot")
+        elif self.specmoe_pool is not None:
+            raise ValueError("specmoe_pool only applies to specmoe")
+        if self.draft_depth is not None:
+            limit = 16 if self.method == "specmoe" else 12 if self.model == "q36" else 8
+            if (self.method not in ("mtp-evict", "specmoe") or
+                    type(self.draft_depth) is not int or not 1 <= self.draft_depth <= limit):
+                raise ValueError(f"draft_depth needs mtp-evict or specmoe and a value in 1..{limit}")
         tri = self.method == "tri"
         fp8 = self.model == "q35_122b_fp8"
         if self.gpu_budget_gib is not None and (
@@ -66,11 +82,15 @@ class Profile:
 
     @property
     def depth(self):
+        if self.draft_depth is not None:
+            return self.draft_depth
+        if self.method == "specmoe":
+            return 4
         if self.method == "ar":
             return 0
         if self.method == "tri":
             return 4
-        if self.model != "g4" and self.method == "adaptive" and self.task == "mtbench":
+        if self.model != "g4" and self.method in ("adaptive", "mtp-evict") and self.task == "mtbench":
             return 5
         return _DEPTH["g4" if self.model == "g4" else "q36"][TASKS.index(self.task)]
 
@@ -87,9 +107,14 @@ class Profile:
         if self.model == "q35_122b_fp8":
             return None  # Size from the measured baseline and all four expert banks.
         group = self.method
-        if group in ("fixed", "adaptive"):
+        if group in ("fixed", "adaptive", "mtp-evict", "specmoe"):
             group = "tri" if self.model == "g4" else "long" if self.depth > 8 else "two"
-        return _SLOTS[self.model][group][tuple(PREFILL).index(self.bs)]
+        slots = _SLOTS[self.model][group][tuple(PREFILL).index(self.bs)]
+        if self.model == "q36" and self.method == "mtp-evict":
+            # Qwen captures distinct Full and reconcile graphs for each (live BS, width).
+            # Above the BS4 x 6 profile, reserve 36 MiB per extra pair on the 24 GiB card.
+            slots -= 6 * max(0, self.bs * (self.depth + 1) - 24)
+        return slots
 
     def engine_options(self, assistant=None):
         """Constructor settings. Call install before any speculative graph capture."""
@@ -97,8 +122,8 @@ class Profile:
         fp8 = self.model == "q35_122b_fp8"
         tri = self.method == "tri"
         ar = self.method == "ar"
-        if bool(assistant) != (not qwen and not ar):
-            raise ValueError("Only speculative Gemma 4 requires an assistant path")
+        if bool(assistant) != (not qwen and not ar and self.method != "specmoe"):
+            raise ValueError("Only Gemma 4 MTP methods require an assistant path")
         bs = self.bs
         options = dict(
             moe_strategy="offload", moe_cache_auto=self.slots is None, moe_cache_size=self.slots or 0,
@@ -114,6 +139,10 @@ class Profile:
         )
         if ar:
             return options
+        if self.method == "specmoe":
+            options.update(speculative_algorithm="specmoe", speculative_num_steps=self.depth,
+                           cuda_graph_max_bs=0, cuda_graph_bs=[])
+            return options
         # F and M share the original scratch allocation. HumanEval needs 13
         # rows on Qwen, beyond the constructor's single-round depth limit.
         reserve = max(5, self.depth) if qwen and not tri else self.depth
@@ -126,6 +155,8 @@ class Profile:
         if qwen:
             options.update(speculative_max_input_tokens=450, speculative_max_output_tokens=256,
                            speculative_seed_experts=True, speculative_prompt_lookup=0)
+            if self.method == "mtp-evict":
+                options.update(speculative_graph_widths=list(range(1, self.depth + 2)))
         else:
             options.update(speculative_draft_model_path=str(assistant))
         if tri:
@@ -137,7 +168,7 @@ class Profile:
                            speculative_prefetch_gap_capacity=gap, speculative_verify_prefetch_layer_experts=full)
         return options
 
-    def install(self, llm, observe=None):
+    def install(self, llm, observe=None, *, evict=None):
         """Apply the execution policy once per fresh LLM, returning its live expert controller."""
         from freetoken.engine.trispec import enable_baseline, enable_trispec
 
@@ -152,7 +183,13 @@ class Profile:
         if self.model == "q35_122b_fp8" and (cache.num_layers != 48 or cache.quant_format != "fp8_block"):
             raise ValueError("Expected Qwen3.5-122B-A10B with block-FP8 experts")
         llm.prefill_budget = PREFILL[self.bs]
+        if self.method == "mtp-evict":
+            if evict is None or evict.depth != self.depth or evict.max_bs != self.bs:
+                raise ValueError("Supply an EVICT policy matching the draft depth and concurrency")
+        elif evict is not None:
+            raise ValueError("EVICT costs only apply to mtp-evict")
         if self.method == "tri":
             return enable_trispec(llm, share_prefill=self.share_prefill, defer_prefill=self.defer_prefill,
                                   prefetch=self.prefetch, margin=self.margin, observe=observe).experts
-        return enable_baseline(llm, depth=self.depth, p_min=self.p_min, observe=observe)
+        return enable_baseline(llm, depth=self.depth, p_min=self.p_min, observe=observe,
+                               evict=evict, specmoe_pool=self.specmoe_pool)

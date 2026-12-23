@@ -6,5 +6,6 @@ from freetoken.utils import Registry
 PROPOSERS = Registry[str]("Speculative proposer")
 PROPOSERS.register("mtp")("freetoken.spec.mtp.proposer:MTPProposer")
 PROPOSERS.register("dflash")("freetoken.spec.dflash.proposer:DFlashProposer")
+PROPOSERS.register("specmoe")("freetoken.spec.specmoe:SpecMoEProposer")
 
 __all__ = ["PROPOSERS"]

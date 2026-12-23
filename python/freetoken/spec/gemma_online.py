@@ -14,6 +14,23 @@ def _row_mask(counts, width, device):
     return (torch.arange(width, device=device) < lengths[:, None]).flatten()
 
 
+def narrow_verify(batch, backend):
+    """Keep the scheduler's full reservation for rollback, but launch only the chosen width."""
+    width = max(batch.speculative_draft_counts) + 1
+    if width == batch.rows_per_req:
+        return batch
+    view = copy(batch)
+    view.rows_per_req = width
+    view.reqs = view.padded_reqs = [copy(r) for r in batch.reqs]
+    for r in view.reqs:
+        r.device_len = r.cached_len + width
+    for name in ("input_ids", "positions", "out_loc", "speculative_row_mask"):
+        rows = getattr(batch, name).view(batch.size, -1)
+        setattr(view, name, rows[:, :width].flatten())
+    backend.prepare_metadata(view)
+    return view
+
+
 class GemmaWindow:
     """Own only the uncommitted suffix. Full rewrites it before the normal verify drain."""
 
@@ -85,7 +102,11 @@ class GemmaWindow:
         self.round += 1
         if cfg.speculative_skip_last_preverify and self.round == cfg.speculative_max_loops:
             p_min = getattr(proposer, "draft_p_min", None)
-            if p_min is not None:
+            evict = getattr(proposer, "evict", None)
+            if evict is not None:
+                draft, scores = draft
+                rooms = evict.select(scores, rooms, batch.size)
+            elif p_min is not None:
                 # Fixed-width assistant graphs retain only the confident prefix.
                 draft, scores = draft
                 lengths = (scores >= p_min).cumprod(1).sum(1).tolist()

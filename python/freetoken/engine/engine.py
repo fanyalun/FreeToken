@@ -227,7 +227,7 @@ def _adjust_spec_config(config, override, windowed_kv: bool) -> None:
     runner = _spec_runner()
     runner.adjust_config(config, override)
     override("spec_slot_states", runner.slot_states(config))
-    if windowed_kv and not (config.speculative_algorithm == "mtp"
+    if windowed_kv and not (config.speculative_algorithm in ("mtp", "specmoe")
                             and config.hf_config.architectures[0] == "Gemma4ForConditionalGeneration"
                             and config.model_spec.spec_proposers):
         raise ValueError(
@@ -1641,9 +1641,12 @@ class Engine:
         runner = getattr(self, "speculative_runner", None)
         if runner is not None:
             runner.invalidate()
-        # External three-level graphs and their expert controller live outside graph_runner.
-        if self.spec is not None and self.config.speculative_mode == "three_level_gpu" and (
-                self.config.speculative_prefetch or self.config.speculative_graph == "full"):
+        # External graphs and speculative expert controllers live outside graph_runner.
+        if self.spec is not None and (
+            getattr(self.config, "speculative_algorithm", None) == "specmoe"
+            or (self.config.speculative_mode == "three_level_gpu" and (
+                self.config.speculative_prefetch or self.config.speculative_graph == "full"))
+        ):
             self.spec.detach(keep_kv=False)
             self.spec = None
         if self.cpu_moe_executor is not None:

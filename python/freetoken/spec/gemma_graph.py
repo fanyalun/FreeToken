@@ -7,6 +7,7 @@ import torch
 
 from freetoken.engine.graph import GraphCaptureBuffer
 from freetoken.engine.sample import draft_confidence
+from .evict import confidence as evict_confidence
 
 
 class GemmaGraphWorkspace:
@@ -146,7 +147,8 @@ def draft_chain(proposer, rows, lengths, pending, depth, indices):
     token = pending
     draft = proposer.draft
     result = []
-    scores = [] if getattr(proposer, "draft_p_min", None) is not None else None
+    evict = getattr(proposer, "evict", None)
+    scores = [] if evict is not None or getattr(proposer, "draft_p_min", None) is not None else None
     for _ in range(depth):
         x = proposer.embed.forward(token).reshape(bs, 1, -1)
         x = draft.pre_projection(torch.cat((x, hidden), dim=-1))
@@ -158,7 +160,8 @@ def draft_chain(proposer, rows, lengths, pending, depth, indices):
             logits = draft.lm_head(out.last_hidden_state)
         token = logits.reshape(bs, -1).argmax(dim=-1)
         if scores is not None:
-            scores.append(draft_confidence(logits.reshape(bs, -1)))
+            score = evict_confidence if evict is not None else draft_confidence
+            scores.append(score(logits.reshape(bs, -1)))
         result.append(token)
         hidden = draft.post_projection(out.last_hidden_state)
     tokens = torch.stack(result, dim=1)

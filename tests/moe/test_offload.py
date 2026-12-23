@@ -39,6 +39,54 @@ def _make_layer_and_cache():
     return layer, cache
 
 
+def test_specmoe_routes_each_row_to_resident_slots_and_scales_after_softmax():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from freetoken.spec.specmoe import SpecMoEExperts
+
+    cache = Mock(slot_for_id=torch.tensor([[2, -1, 0, 1]], dtype=torch.int32))
+    layer = Mock(layer_id=0)
+    ctrl = SimpleNamespace(cache=cache, pool="resident", top_k=2, draft_routes=0)
+    # Expert 1 wins globally but is absent. The two requests have different
+    # winners and the physical slots differ from the expert IDs.
+    logits = torch.tensor([[3., 9., 2., 0.], [0., 9., 1., 3.]])
+    scale = torch.tensor([2., 3., 5., 7.])
+    SpecMoEExperts.draft(ctrl, layer, torch.zeros(2, 4), logits, scale)
+    _, _, weights, slots = layer._expert_gemm.call_args.args
+    assert slots.tolist() == [[2, 0], [1, 0]]
+    expected = torch.tensor([[3., 2.], [3., 1.]]).softmax(-1) * torch.tensor([[2., 5.], [7., 5.]])
+    torch.testing.assert_close(weights, expected)
+
+
+def test_specmoe_promotes_overflow_without_evicting_an_older_hot_expert():
+    from freetoken.moe.offload_cache import OffloadMoeCache
+    from freetoken.spec.specmoe import pin_hot
+
+    cache = OffloadMoeCache(2, 4, 12, torch.device("cpu"), pool_of_layer=[0, 1],
+                            pool_sizes=[2, 2], buffer_slots=8, prefill_overlap=True)
+    cache.set_bank_sources({"gate_up": [torch.empty(4, 32, 8) for _ in range(2)],
+                            "down": [torch.empty(4, 8, 16) for _ in range(2)]})
+    stage = cache.stage_views(1, 0)
+    for i, bank in enumerate(stage):
+        bank[0].fill_(i + 1)
+        bank[1].fill_(i + 3)
+    pin_hot(cache, 1, torch.tensor([9, 8, 0, 0]), stage, 2)
+    owners, usage = cache.pool_state(1)
+    slot = int(cache.slot_for_id[1, 0])
+    usage.fill_(2)
+    usage[slot] = 1
+    for i, bank in enumerate(stage):
+        bank[0].zero_()
+        bank[2].fill_(i + 5)
+    hot, moved = pin_hot(cache, 1, torch.tensor([6, 0, 7, 0]), stage, 2)
+    assert hot.tolist() == [2, 0] and moved == 1
+    assert cache.slot_for_id[1].tolist() == [slot, -1, 1 - slot, -1]
+    assert owners[[slot, 1 - slot]].tolist() == [4, 6]
+    for i, bank in enumerate(cache.pool_bank_views(1)):
+        assert bank[slot].eq(i + 1).all() and bank[1 - slot].eq(i + 5).all()
+
+
 def test_dummy_expert_banks_follow_the_kernel_layout(monkeypatch):
 
     from freetoken.kernel import backend

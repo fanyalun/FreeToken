@@ -1198,6 +1198,9 @@ class OffloadMoeCache:
         from freetoken.moe.offload_kernels import reset_cache
 
         reset_cache(self)
+        prompt = getattr(self, "trispec_prefill", None)
+        if hasattr(prompt, "reset"):
+            prompt.reset()
         # Per-expert recency is not cache_size-shaped, so reset_cache leaves it alone; wipe
         # it here so a new sequence starts with cold hybrid fetch priorities.
         self.expert_recency.fill_(-1)

@@ -14,6 +14,7 @@ from freetoken.attention.triton import TritonMetadata
 from freetoken.core import Batch
 from freetoken.kvcache.linear_state_pool import LinearStatePool, LinearVerifyScratch
 from freetoken.scheduler.mm import decode_mrope_positions, make_mrope_positions
+from freetoken.spec.evict import confidence as evict_confidence
 from .qwen_mtp import _can_join_capture_branch
 from .sample import draft_confidence
 from .speculative import SpeculativeFrontier
@@ -154,6 +155,7 @@ class _DraftChain:
     seed: torch.Tensor
     hidden: torch.Tensor
     candidates: torch.Tensor
+    scores: torch.Tensor | None = None
     graph: object = None
 
 
@@ -304,6 +306,8 @@ class QwenBatchedOnlineRuntime:
                              dtype=torch.int32, device=engine.device),
                 torch.zeros_like(entry.ids), torch.zeros_like(entry.hidden),
                 torch.zeros((bs, depth), dtype=torch.int32, device=engine.device))
+            if self.evict is not None:
+                chain.scores = torch.empty((bs, depth), dtype=torch.float32, device=engine.device)
 
             def forward():
                 token, previous = chain.seed, chain.hidden
@@ -318,7 +322,9 @@ class QwenBatchedOnlineRuntime:
                         with engine.ctx.forward_batch(entry.batch):
                             value = engine.mtp.forward(entry.batch.input_ids, entry.hidden)
                             logits_hidden, previous = value if isinstance(value, tuple) else (value, value)
-                            token = engine.mtp.map_tokens(engine.mtp.greedy(logits_hidden)).to(torch.int32)
+                            token = engine.mtp.map_tokens(self._draft_token(logits_hidden, entry.batch)).to(torch.int32)
+                            if chain.scores is not None:
+                                chain.scores[:, step + 1].copy_(self.confidence[:bs])
 
             with engine.model.forward_host_ctx(entry.batch, True):
                 forward()
@@ -333,6 +339,8 @@ class QwenBatchedOnlineRuntime:
         host = _request_params(reqs, starts, widths)
         chain.params.copy_(host, non_blocking=True)
         chain.seed.copy_(seeds.reshape(bs))
+        if chain.scores is not None:
+            chain.scores[:, 0].copy_(torch.stack([self.requests[r.uid].confidence for r in reqs]))
         chain.hidden.copy_(hidden.reshape_as(chain.hidden))
         self.forward_batches["draft"] = max(self.forward_batches.get("draft", 0), bs)
         self.forward_widths["draft"] = 1
@@ -348,16 +356,18 @@ class QwenBatchedOnlineRuntime:
     joint_prefill = None
     two_level_depth = None
     draft_p_min = None
+    evict = None
     observe_two_level = None
 
     def _draft_token(self, hidden, batch):
         mtp = self.engine.mtp
-        if self.draft_p_min is None:
+        if self.draft_p_min is None and self.evict is None:
             return mtp.greedy(hidden)
         if batch.is_prefill:
             hidden = hidden[batch.attn_metadata.get_last_indices(batch.size)].contiguous()
         logits = mtp.logits(hidden)
-        self.confidence[:len(logits)].copy_(draft_confidence(logits))
+        score = evict_confidence if self.evict is not None else draft_confidence
+        self.confidence[:len(logits)].copy_(score(logits))
         return logits.argmax(-1)
 
     def _call(self, phase, reqs, starts, tokens, lengths, *, private=False, hidden=None, trees=None,
@@ -650,7 +660,7 @@ class QwenBatchedOnlineRuntime:
             state = self.requests[req.uid]
             state.seed = predicted[i, count - 1:count].clone()
             state.hidden = next_hidden[i, count - 1:count].clone()
-            if self.draft_p_min is not None:
+            if self.draft_p_min is not None or self.evict is not None:
                 state.confidence = self.confidence[i * self.forward_widths["reconcile"] + count - 1].clone()
             if private:
                 state.provisional.draft_valid_len = state.provisional.target_valid_len
@@ -760,13 +770,16 @@ class QwenBatchedOnlineRuntime:
                                               prefix_routes=routes if filter_routes else None)
         output, counts, accepted, terminal = self._accept(reqs, inputs, predicted, widths,
             [remaining[r.uid] for r in reqs], eos_ids)
+        continuing = [i for i, ended in enumerate(terminal) if not ended]
+        if continuing:
+            # Commit graphs can reuse the memory holding the Full graph's outputs.
+            next_tokens, next_hidden = predicted[continuing], hidden[continuing]
         self._commit(reqs, counts, False)
         if getattr(experts, "buffered", False):
             experts.commit_heat(counts, self.forward_widths["verify"])
-        continuing = [i for i, ended in enumerate(terminal) if not ended]
         if continuing:
             self._reconcile([reqs[i] for i in continuing], [starts[i] for i in continuing],
-                predicted[continuing], hidden[continuing], [counts[i] for i in continuing], False)
+                next_tokens, next_hidden, [counts[i] for i in continuing], False)
         result = {}
         for req, state, tokens, count, width, matched in zip(reqs, states, output, counts, widths, accepted):
             state.frontier.target_valid_len += count
@@ -797,6 +810,18 @@ class QwenBatchedOnlineRuntime:
             self._window(req, remaining[req.uid])
         eos_ids = scheduler.eos_token_ids
         if mixed:
+            return self._full_verify(scheduler, reqs, remaining, eos_ids)
+        if self.evict is not None:
+            limits = [self.requests[r.uid].window.candidate_limit for r in reqs]
+            if max(limits):
+                drafts = self._propose(scheduler, reqs, [n + 1 for n in limits])
+                if max(limits) == 1:
+                    scores = torch.stack([self.requests[r.uid].confidence for r in reqs])[:, None]
+                else:
+                    scores = self.draft_chains[len(reqs)].scores
+                counts = self.evict.select(scores, limits, len(reqs))
+                for req, row, n in zip(reqs, drafts.tolist(), counts):
+                    self.requests[req.uid].window.candidates.extend(row[1:n + 1])
             return self._full_verify(scheduler, reqs, remaining, eos_ids)
         order = getattr(config, "speculative_prompt_lookup", 0)
         if order and len(reqs) == 1 and self.runner.tree is None and not reqs[0].mm_items:
@@ -987,7 +1012,7 @@ class QwenBatchedOnlineRuntime:
             state = self.requests[req.uid]
             state.seed = seeds[i:i + 1].clone()
             state.hidden = next_hidden[row:row + 1].clone()
-            if self.draft_p_min is not None:
+            if self.draft_p_min is not None or self.evict is not None:
                 state.confidence = self.confidence[i].clone()
         self.forward_batches["prefill"] = max(self.forward_batches.get("prefill", 0), len(reqs))
         for req in reqs:

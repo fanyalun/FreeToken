@@ -120,7 +120,7 @@ def enable_trispec(llm, *, share_prefill=True, routed_prefill=True, defer_prefil
     return state
 
 
-def enable_baseline(llm, *, depth, p_min=None, observe=None):
+def enable_baseline(llm, *, depth, p_min=None, observe=None, evict=None, specmoe_pool=None):
     """Install demand-only prompt transfers and an optional raw draft -> Full chain."""
     from freetoken.moe.trispec_overlap import RoutedPrefill
     from freetoken.spec.gemma_online import GemmaOnlineRuntime
@@ -131,6 +131,17 @@ def enable_baseline(llm, *, depth, p_min=None, observe=None):
     if (not en.config.offline_mode or getattr(cache, "trispec_prefill", None) is not None
             or llm.decode_manager.runnable or llm.prefill_manager.runnable):
         raise RuntimeError("Install a baseline once on an idle offline engine")
+    if specmoe_pool is not None:
+        from freetoken.spec.specmoe import HotPrefill, SpecMoEExperts, SpecMoEProposer
+        if (rt is not None or llm.spec is None or not isinstance(llm.spec.proposer, SpecMoEProposer)
+                or llm.spec.k != depth or evict is not None or p_min is not None):
+            raise ValueError("Expected a target-only SpecMoE runner")
+        with torch.cuda.stream(en.stream):
+            ctrl = SpecMoEExperts(en, depth, specmoe_pool)
+            llm.spec.experts = llm.spec.proposer.experts = ctrl
+            llm.spec.proposer.observe = observe
+            cache.trispec_prefill = HotPrefill(ctrl)
+        return ctrl
     if depth == 0:
         if rt is not None or llm.spec is not None:
             raise ValueError("AR requires a target without a draft model")
@@ -151,8 +162,9 @@ def enable_baseline(llm, *, depth, p_min=None, observe=None):
             rt.coordinator.budget = replace(rt.coordinator.budget, max_loops=1, submit_rows=depth + 1)
             rt.coordinator.outer_width = depth + 1
             rt.draft_p_min = p_min
+            rt.evict = evict
             rt.observe_two_level = observe
-            if p_min is not None:
+            if p_min is not None or evict is not None:
                 rt.confidence = torch.empty(en.config.max_running_req * rt.width, device=en.device,
                                             dtype=torch.float32)
         else:
@@ -161,6 +173,7 @@ def enable_baseline(llm, *, depth, p_min=None, observe=None):
                     or runner.proposer.draft_graph or runner.proposer.draft.config.use_ordered_embeddings):
                 raise ValueError("Expected a fresh Gemma assistant and target graph pool")
             runner.proposer.draft_p_min = p_min
+            runner.proposer.evict = evict
             runner.observe_two_level = observe
         if ctrl.copy_stream == en.stream:
             ctrl.copy_stream = torch.cuda.Stream(device=en.device)

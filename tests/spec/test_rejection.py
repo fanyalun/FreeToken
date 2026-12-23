@@ -7,6 +7,18 @@ cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 VOCAB = 8
 
 
+def test_evict_scores_prefixes_with_live_costs_and_output_limits():
+    from freetoken.spec.evict import Evict
+
+    policy = Evict(2, 2, [[1, 2, 3], [1, 1.2, 1.55]])
+    p = torch.tensor([[0.6, 0.6], [0.95, 0.95]])
+    # The first request scores 1.6/1.2 vs 1.96/1.55. Adding 0.6 instead
+    # of the joint probability 0.36 would select the second draft too.
+    assert policy.select(p, [2, 2], 2) == [1, 2]
+    assert policy.select(p, [0, 1], 2) == [0, 1]
+    assert policy.select(p[1:], [2], 1) == [0]
+
+
 def test_tree_sampling_penalties_exclude_siblings_and_count_repeated_ancestors():
     from freetoken.engine.sample import BatchSamplingArgs, Sampler
     from freetoken.engine.speculative_tree import TreeProposal, tree_paths

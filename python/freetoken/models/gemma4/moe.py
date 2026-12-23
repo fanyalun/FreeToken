@@ -26,12 +26,14 @@ class Gemma4Router(BaseOP):
 
         self.gemma4_fused_routing = gemma4_fused_routing
 
-    def forward(self, x: torch.Tensor):
+    def logits(self, x: torch.Tensor):
         h = self.norm.forward(x)
         h = h * self.scale * self._scalar_root
-        logits = self.proj.forward(h)
+        return self.proj.forward(h)
+
+    def forward(self, x: torch.Tensor):
         return self.gemma4_fused_routing(
-            logits,
+            self.logits(x),
             self.per_expert_scale,
             self._top_k,
         )
@@ -63,7 +65,12 @@ class Gemma4MLP(BaseOP):
         residual = x
         cache = getattr(self.experts, "offload_cache", None)
         prompt = getattr(cache, "trispec_prefill", None)
-        if prompt is not None and get_active_batch().is_prefill:
+        draft = getattr(get_active_batch(), "specmoe", None)
+        if draft is not None:
+            shared = self.shared_mlp.forward(pre_ff)
+            routed = draft.draft(self.experts, self.pre_feedforward_layernorm_2.forward(x),
+                                 self.router.logits(x), self.router.per_expert_scale)
+        elif prompt is not None and get_active_batch().is_prefill:
             topk_weights, topk_ids = self.router.forward(x)
             hits = cache.prompt_frequencies(topk_ids)
             with prompt.stage_prompt(cache, self.experts.layer_id, hits) as views:
