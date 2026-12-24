@@ -9,7 +9,8 @@ import sys
 from pathlib import Path
 
 import freetoken
-from bench_trispec import TASKS, digest
+from bench_trispec import digest
+from freetoken.trispec import FP8_TASKS as TASKS
 
 
 def candidates(bs):

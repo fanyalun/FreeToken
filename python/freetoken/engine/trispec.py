@@ -66,7 +66,9 @@ def enable_trispec(llm, *, share_prefill=True, routed_prefill=True, defer_prefil
             not cfg.speculative_skip_last_preverify and cfg.speculative_preverify_top_h == 1 and
             en.dtype == torch.bfloat16 and cfg.tp_info.size == 1 and cfg.page_size == 1 and
             cfg.attention_backend == "triton" and cfg.model_config.num_experts_per_tok == 8 and cache is not None and
-            (cfg.max_running_req <= 8 or (qwen and cfg.max_running_req == 16 and cache.quant_format == "fp8_block")) and
+            (cfg.max_running_req <= 8
+             or (cfg.max_running_req in (16, 32) and cache.quant_format == "bf16")
+             or (qwen and cfg.max_running_req == 16 and cache.quant_format == "fp8_block")) and
             cache.prefill_overlap and cache.buffer_slots == 2 * cache.num_experts and
             not cache.prefill_hit_d2d and not cache.cpu_layer_ids and not cache._unpinned_layers):
         raise ValueError("Expected the offline TP1 BF16 D4 x 3, top-1 + ready, double-buffered profile")

@@ -5,11 +5,13 @@ import argparse
 import hashlib
 import json
 import time
+from contextlib import nullcontext
 from dataclasses import asdict
 from pathlib import Path
+from statistics import mean
 from unittest.mock import patch
 
-from freetoken.trispec import METHODS, MODELS, PREFETCH, PREFILL, TASKS, Profile
+from freetoken.trispec import ADDITIONAL_TASKS, METHODS, MODELS, PREFETCH, PREFILL, TASKS, Profile
 
 
 def arguments():
@@ -18,6 +20,8 @@ def arguments():
     p.add_argument("--target", type=Path)
     p.add_argument("--assistant", type=Path, help="Gemma 4 assistant for MTP methods")
     p.add_argument("--inputs", type=Path, help="JSON mapping task names to arrays of prompt token IDs")
+    p.add_argument("--image-root", type=Path, help="MMSpec image directory, default: images beside --inputs")
+    p.add_argument("--private-slots", type=int, help="Private expert slots per layer at BF16 BS16/32")
     p.add_argument("--output", type=Path, help="New JSON result file")
     p.add_argument("--dry-run", action="store_true", help="Print the resolved profile without loading weights")
     p.add_argument("--task", choices=TASKS, default="mtbench")
@@ -50,7 +54,7 @@ def arguments():
         profile = Profile(args.model, args.task, args.bs, args.method, args.prefetch,
                           args.adaptive_rounds, args.share_prefill, args.defer_prefill,
                           gpu_budget_gib=args.gpu_budget_gib, draft_depth=args.draft_depth,
-                          specmoe_pool=args.specmoe_pool,
+                          specmoe_pool=args.specmoe_pool, private_slots=args.private_slots,
                           prefetch_limits=tuple(args.prefetch_limits) if args.prefetch_limits else None)
         assistant = args.assistant
         if args.dry_run and profile.model == "g4" and profile.method not in ("ar", "specmoe") and not assistant:
@@ -58,6 +62,10 @@ def arguments():
         options = profile.engine_options(assistant)
     except ValueError as exc:
         p.error(str(exc))
+    if args.image_root and args.task != "mmspec":
+        p.error("--image-root requires --task mmspec")
+    if args.task in ADDITIONAL_TASKS and args.bs >= 16 and (args.limit != 64 or args.max_tokens != 256):
+        p.error("The BS16/32 panels use 64 requests and a 256-token output cap")
     return args, profile, options
 
 
@@ -189,7 +197,7 @@ def calibrate_evict(policy, runtime, generate, prompts, samples, compiled, captu
     return times
 
 
-def measure(llm, profile, prompts, max_tokens, *, evict_costs=None, evict_samples=2):
+def measure(llm, profile, prompts, max_tokens, *, evict_costs=None, evict_samples=2, vision=None):
     import torch
     import triton
     from freetoken.core import SamplingParams
@@ -213,16 +221,43 @@ def measure(llm, profile, prompts, max_tokens, *, evict_costs=None, evict_sample
     llm.send_result = record
     stream = llm.stream if ctrl is None else llm.engine.stream
 
-    def generate(batch, params):
+    live = []
+    if profile.method == "ar" and profile.task in ADDITIONAL_TASKS:
+        schedule = llm.decode_manager.schedule_next_batch
+
+        def observed_schedule():
+            batch = schedule()
+            if batch is not None:
+                live.append(len(batch.reqs))
+            return batch
+
+        llm.decode_manager.schedule_next_batch = observed_schedule
+
+    def generate(batch, params, *, calibrating=False):
+        live.clear()
         windows.clear()
         timings.clear()
         reset_queue(cache, ctrl)
+        images = None
+        if vision is not None:
+            if llm.engine.encoder_cache._entries:
+                raise RuntimeError("Vision cache leaked across queue boundaries")
+            vision.encodes.clear()
+            llm.engine.mm_joints = 0
+            if not calibrating:
+                images = vision.images[:len(batch)]
         torch.cuda.synchronize()
         start = time.perf_counter()
         with torch.cuda.stream(stream):
-            result = llm.generate(batch, params)
+            result = llm.generate(batch, params, images=images)
         torch.cuda.synchronize()
-        return result, time.perf_counter() - start
+        elapsed = time.perf_counter() - start
+        if vision is not None:
+            if llm.engine.encoder_cache._entries:
+                raise RuntimeError("Vision cache leaked across queue boundaries")
+            if sorted(vision.encodes) != sorted(vision.hashes[:len(images) if images else 0]):
+                raise RuntimeError("Expected one vision encoder call per request")
+        return result, elapsed
 
     compiled, captures, excluded = [], [], []
     begin = torch.cuda.CUDAGraph.capture_begin
@@ -241,12 +276,14 @@ def measure(llm, profile, prompts, max_tokens, *, evict_costs=None, evict_sample
         if evict is not None:
             if evict.costs is None:
                 calibration["samples_ms"] = calibrate_evict(
-                    evict, llm.online_spec, generate, prompts, evict_samples, compiled, captures)
+                    evict, llm.online_spec, lambda b, s: generate(b, s, calibrating=True),
+                    prompts if vision is None else vision.questions, evict_samples, compiled, captures)
             calibration["costs_ms"] = evict.costs.tolist()
         # Exercise shrinking batches and refills outside measurement.
-        warm = prompts[:min(16, profile.bs * 2 + 2)]
+        warm_limit = 32 if profile.task in ADDITIONAL_TASKS and profile.bs >= 16 else 16
+        warm = prompts[:min(warm_limit, profile.bs * 2 + 2)]
         lengths = (6, 11, 14, 18, 20, 24, 27, 32, 17, 21, 23, 26, 32, 42, 44, 52)
-        generate(warm, [SamplingParams(max_tokens=n, ignore_eos=True) for n in lengths[:len(warm)]])
+        generate(warm, [SamplingParams(max_tokens=n, ignore_eos=True) for n in (lengths * 2)[:len(warm)]])
         for _ in range(6):
             compiled.clear()
             captures.clear()
@@ -289,7 +326,15 @@ def measure(llm, profile, prompts, max_tokens, *, evict_costs=None, evict_sample
     demand_bytes = counts["logical_total_bytes"] - prefetch_bytes
     if ctrl is not None and demand_bytes != counts["preverify_demand_loads_bytes"] + counts["verify_demand_loads_bytes"]:
         raise RuntimeError("Expert demand and prefetch transfers do not sum to decode IO")
-    return dict(tokens=tokens, stats=[timings[i] for i in range(len(prompts))],
+    if profile.method != "ar":
+        live = [len(w["old"]) for w in windows]
+    if (profile.task in ADDITIONAL_TASKS and max_tokens > 1 and len(prompts) >= profile.bs
+            and max(live, default=0) != profile.bs):
+        raise RuntimeError(f"Requested BS{profile.bs} but decode peaked at {max(live, default=0)}")
+    tpot = [timings[i]["predicted_ms"] / (len(row) - 1) for i, row in enumerate(tokens) if len(row) > 1]
+    return dict(**({"decode_live": live} if profile.task in ADDITIONAL_TASKS else {}),
+                mean_request_tpot_ms=mean(tpot) if tpot else None, valid_tpot_requests=len(tpot),
+                expert_h2d_bytes=expert_bytes, tokens=tokens, stats=[timings[i] for i in range(len(prompts))],
                 **({"evict": calibration} if evict else {}),
                 windows=windows, metrics=counts, target_replays=replays, excluded=excluded, wall_seconds=wall,
                 stage_replays=stage_replays, expert_h2d_bytes_per_token=expert_bytes / total,
@@ -306,6 +351,8 @@ def main():
                 slots=profile.slots, engine_options=options, limit=args.limit, max_tokens=args.max_tokens,
                 rounds=3 if profile.method == "tri" else int(profile.method != "ar"),
                 dtype="bfloat16", temperature=0, ignore_eos=False, target=str(args.target) if args.target else None)
+    if profile.private_slots is None:
+        meta["profile"].pop("private_slots")
     if profile.specmoe_pool is None:
         meta["profile"].pop("specmoe_pool")
     if profile.draft_depth is None:
@@ -317,9 +364,13 @@ def main():
         raise FileExistsError(args.output)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     prompts = json.loads(args.inputs.read_bytes())[profile.task][:args.limit]
-    if len(prompts) != args.limit or any(not isinstance(row, list) or not 1 <= len(row) <= 450
+    if len(prompts) != args.limit or any(not isinstance(row, list) or not 1 <= len(row) <= profile.max_input
                                          or any(type(t) is not int or t < 0 for t in row) for row in prompts):
-        raise ValueError("Expected the requested number of pretokenized prompts, each 1..450 tokens")
+        raise ValueError(f"Expected {args.limit} pretokenized prompts of 1..{profile.max_input} tokens each")
+    if profile.task in ADDITIONAL_TASKS and profile.bs >= 16:
+        required = sum(sorted(map(len, prompts))[-profile.bs:]) + profile.bs * (args.max_tokens + 16)
+        if options["num_token_override"] < required or options["max_extend_tokens"] < profile.bs * 128:
+            raise ValueError("Insufficient KV capacity or calibration prefill budget")
     import torch
     import triton
     import freetoken
@@ -344,8 +395,20 @@ def main():
             raise ValueError("EVICT cost profile does not match the engine or model")
         costs = Evict(profile.bs, profile.depth, prior["evict"]["costs_ms"]).costs
         meta["evict_costs_sha256"] = digest(args.evict_costs)
-    llm = LLM(str(args.target), dtype=torch.bfloat16,
-              mm=MultimodalConfig(disabled_encoders=frozenset(ENCODER_KINDS)), **options)
+    visual = profile.task == "mmspec"
+    panel = args.inputs.with_name(profile.task + ".json")
+    if profile.task in ADDITIONAL_TASKS and (visual or panel.exists()):
+        meta["panel_sha256"] = digest(panel)
+    if visual:
+        from trispec_vision import VisionInput, vision_config
+
+        image_root = args.image_root or args.inputs.parent / "images"
+        mm = vision_config()
+        meta["vision_script_sha256"] = digest(Path(__file__).with_name("trispec_vision.py"))
+    else:
+        mm = MultimodalConfig(disabled_encoders=frozenset(ENCODER_KINDS))
+    meta["mm"] = repr(mm)
+    llm = LLM(str(args.target), dtype=torch.bfloat16, mm=mm, **options)
     try:
         with torch.inference_mode(), torch.cuda.stream(llm.engine.stream):
             # Querying the device name earlier would initialize CUDA before Engine binds its GPU.
@@ -357,8 +420,14 @@ def main():
                 meta["memory_plan"] = plan.as_dict()
             if costs is not None and meta["gpu"] != saved.get("gpu"):
                 raise ValueError("EVICT cost profile does not match the GPU")
-            result = measure(llm, profile, prompts, args.max_tokens,
-                             evict_costs=costs, evict_samples=args.evict_samples or 2)
+            meta.update(pools=list(cache.pool_sizes), buffers=cache.buffer_slots, pages=llm.engine.num_pages,
+                        swa_pages=getattr(llm.engine.kv_cache, "swa_num_tokens", None))
+            context = VisionInput(llm, panel, image_root, profile.model, prompts) if visual else nullcontext()
+            with context as vision:
+                result = measure(llm, profile, prompts if vision is None else vision.tokens, args.max_tokens,
+                                 evict_costs=costs, evict_samples=args.evict_samples or 2, vision=vision)
+                if vision is not None:
+                    result["vision"] = dict(encodes=vision.encodes, image_joint=llm.engine.mm_joints)
             meta.update(peak_allocated_bytes=torch.cuda.max_memory_allocated(),
                         peak_reserved_bytes=torch.cuda.max_memory_reserved())
         with args.output.open("x") as file:

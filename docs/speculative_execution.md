@@ -130,13 +130,13 @@ schedules or verify widths.
 [Profile](../python/freetoken/trispec.py) defines the offline configurations.
 [bench_trispec.py](../benchmarks/bench_trispec.py) runs one method and one queue
 per process. The default is **absolute prefetch priority at BS1 and BS2**
-and **direct placement at BS4, BS8 and BS16**. The configured concurrency selects
+and **direct placement at BS4 and above**. The configured concurrency selects
 the policy once, before graph capture. An eight-slot queue draining to one
 active request keeps direct placement. Ordinary LLM and server defaults
 are unchanged.
 
-Run from the repository root with one GPU visible. Use the matching model's
-pretokenized input JSON, an object whose keys are `mtbench`, `gsm8k` and
+Run from the repository root with one GPU visible. For the original tasks, use the matching
+model's pretokenized input JSON, an object whose keys are `mtbench`, `gsm8k` and
 `humaneval`. Each value is an array of prompt token ID arrays in dataset order.
 Supply first-turn prompts with thinking disabled. Use a fresh output path.
 
@@ -154,14 +154,14 @@ python benchmarks/bench_trispec.py --model g4 --target "$GEMMA" --assistant "$AS
 The default queue is `--task mtbench --bs 8 --limit 64 --max-tokens 256`.
 Use `--limit 16` for every arm of the BS8 ablation, including its control.
 Each queue uses BF16 activations, TP1, greedy decoding, natural EOS, naive paged KV
-and 768 positions per slot. All methods use equally
+and 768 positions per slot for these three tasks. All methods use equally
 split per-layer caches, two shared buffers and demand-only routed prefill.
 AR can spend the memory freed by removing the draft on more experts.
 
 The Qwen3.5-122B-A10B-FP8 profile (`q35_122b_fp8`) sets an 80 GiB GPU
 budget and `memory_ratio=0.90`. Use `--gpu-budget-gib 40` to change the
-budget before applying that ratio. Only this profile supports BS16, with
-a 3072-token prefill budget. The engine takes 90% of the available
+budget before applying that ratio. Its BS16 configuration uses a
+3072-token prefill budget. The engine takes 90% of the available
 startup memory, subtracts model weights, KV, recurrent state and workspace,
 then uses the balance for experts. The rest of the device budget provides
 runtime headroom. The dry run shows `slots: null` until the model is loaded.
@@ -236,7 +236,8 @@ or sparse Pre phase. Full retains the unrestricted target router.
 
 SpecMoE accepts `--draft-depth` from 1 to 16 (default 4). MTP-EVICT
 accepts 1 to 12 for Qwen and 1 to 8 for Gemma. Both methods support
-`--bs 1|2|4|8`. Greedy Full evaluates the original top-8 target.
+`--bs 1|2|4|8` on the original tasks and also BS16 and BS32 on the three
+additional tasks below. Greedy Full evaluates the original top-8 target.
 Only the matching prefix and one target correction or bonus can be
 committed, subject to EOS and remaining length. Full overwrites provisional
 KV, rejected rows are released, and Qwen self-drafting uses private GDN
@@ -307,6 +308,91 @@ next ordinary Full layer.
   sparse Pre visibility and generated tokens. Joint Full can also prefetch.
   To reproduce the previous all-direct table, force `--prefetch direct` at
   every batch size. Keep the earlier BS1/2 measurements labeled separately.
+
+#### CNN/DailyMail, MMLU-Pro and MMSpec
+
+The BF16 sweep uses Qwen3.6-35B-A3B (`q36`) and Gemma 4 26B-A4B-it (`g4`).
+Each combination of model, task and concurrency runs five separate continuous
+queues. Each queue receives the same 64 requests in the same order with
+natural EOS and a 256-token output cap.
+
+| Method | Qwen3.6 | Gemma 4 |
+| --- | --- | --- |
+| `ar` | Target only | Target only |
+| `fixed` | MTP depth 2 | Assistant depth 3 |
+| `mtp-evict` | MTP cap 5 | Assistant cap 3 |
+| `specmoe` | Resident pool, depth 4 | Resident pool, depth 4 |
+| `tri` | MTP depth 4, up to 3 rounds | Assistant depth 4, up to 3 rounds |
+
+[Prepare the inputs](../benchmarks/prepare_trispec.py) on CPU with PyArrow
+and the models' tokenizers and vision processors. Supply the CNN/DailyMail
+3.0.0 test Parquet file, the MMLU-Pro test Parquet file, and the MMSpec test
+JSONL with `id`, `topic`, `image` and `turns` fields. Image paths are relative
+to `MMSPEC_IMAGES`. Use a fresh directory for `PANEL`.
+
+```bash
+export PYTHONPATH=python
+python benchmarks/prepare_trispec.py --q36 "$QWEN" --g4 "$GEMMA" \
+    --cnn "$CNN_PARQUET" --mmlu "$MMLU_PARQUET" --mmspec "$MMSPEC_JSONL" \
+    --image-root "$MMSPEC_IMAGES" --output-dir "$PANEL"
+```
+
+Seed 1844 determines the order within article-length quartiles, subject
+categories and image topics. The sampler excludes the pilot draws (32
+per text dataset and 13 images per topic). It checks both models before
+accepting a prompt, with limits of 1728 tokens for `cnn` and 450 tokens
+for `mmlu` and `mmspec` including expanded vision tokens. Keep the three
+task manifests beside `q36-input.json` and `g4-input.json`.
+
+Preview a profile with `python benchmarks/bench_trispec.py --model q36 --task cnn --bs 32 --method mtp-evict --dry-run`.
+The following Bash loop runs all 180 queues sequentially on one visible
+GPU. Set `QWEN`, `GEMMA` and `ASSISTANT` to local checkpoints and `OUT` to
+a fresh results directory. Each command writes one JSON file.
+
+```bash
+set -e
+for model in q36 g4; do
+    target="$QWEN"
+    if [[ $model == g4 ]]; then target="$GEMMA"; fi
+    for task in cnn mmlu mmspec; do
+        for bs in 1 2 4 8 16 32; do
+            for method in ar fixed mtp-evict specmoe tri; do
+                extra=()
+                if [[ $task == mmspec ]]; then extra+=(--image-root "$MMSPEC_IMAGES"); fi
+                if [[ $model == g4 && $method != ar && $method != specmoe ]]; then
+                    extra+=(--assistant "$ASSISTANT")
+                fi
+                if [[ $method == specmoe ]]; then extra+=(--draft-depth 4 --specmoe-pool resident); fi
+                python benchmarks/bench_trispec.py --model "$model" --target "$target" \
+                    --task "$task" --bs "$bs" --method "$method" "${extra[@]}" \
+                    --inputs "$PANEL/$model-input.json" --output "$OUT/$model-$task-$bs-$method.json"
+            done
+        done
+    done
+done
+```
+
+The BS16 and BS32 profiles use 2048 and 4096 prefill tokens respectively.
+The driver checks KV capacity against the longest concurrent prompts
+before loading weights. See `PRIVATE` in [Profile](../python/freetoken/trispec.py)
+for the per-layer expert budgets on a 24 GiB device. If memory is tight,
+`--private-slots N` reduces this count at BS16 or BS32. Record the effective
+count when comparing runs. Two shared staging buffers remain allocated.
+
+MMSpec verifies image hashes and reuses CPU preprocessing. Each timed
+request runs the GPU vision encoder once, including during joint prefill.
+MTP-EVICT uses text-only questions for its untimed calibration. Warmup,
+graph capture and compilation are excluded from all reported queues.
+
+- `tokens_per_second` divides visible output tokens by queue wall time.
+- `mean_request_tpot_ms` averages each request's decode milliseconds per
+  token after the first. `valid_tpot_requests` counts requests with at
+  least two tokens. `tpot_ms` weights by tokens after the first.
+- `expert_h2d_bytes` sums expert loads for prefill and decode including
+  prefetch. Divide `expert_h2d_bytes_per_token` by 1048576 for MiB per
+  output token.
+- `decode_live` records active requests at each decode step. The benchmark
+  checks that the requested concurrency was reached.
 
 #### 122B FP8 prefetch calibration
 

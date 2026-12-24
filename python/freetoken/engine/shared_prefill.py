@@ -168,8 +168,16 @@ def paired_forward(engine, ctrl, full, prompt, *, qwen, verify_graph=None):
 
     ctx, model = engine.ctx, engine.model
     core = model.model
-    if prompt.mm_gather_plan or not prompt.is_prefill or full.phase != "verify":
-        raise ValueError("Joint Full and prefill require two distinct text batches")
+    if not prompt.is_prefill or full.phase != "verify":
+        raise ValueError("Joint Full and prefill require two distinct batches")
+    # Qwen gathers its image rows during prompt preparation. Gemma reaches
+    # this joint forward before Engine.forward_batch consumes the encoder jobs.
+    if prompt.mm_gather_plan:
+        if prompt.mm_embeds is None:
+            engine._run_mm_encoder(prompt)
+        if prompt.mm_embeds.shape[0] != prompt.mm_rows.numel():
+            raise RuntimeError("Missing joint prefill image rows")
+        engine.mm_joints = getattr(engine, "mm_joints", 0) + 1
     # Both may overwrite the shared staging area. Quiesce outstanding Pre
     # transfers before the first overwrite.
     ctrl.stream.wait_stream(ctrl.copy_stream)

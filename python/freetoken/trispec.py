@@ -3,9 +3,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-TASKS = ("mtbench", "gsm8k", "humaneval")
+FP8_TASKS = ("mtbench", "gsm8k", "humaneval")
+ADDITIONAL_TASKS = ("cnn", "mmlu", "mmspec")
+TASKS = FP8_TASKS + ADDITIONAL_TASKS
 MODELS = ("q36", "q35_122b_fp8", "g4")
-PREFILL = {1: 384, 2: 768, 4: 1024, 8: 1536, 16: 3072}
+PREFILL = {1: 384, 2: 768, 4: 1024, 8: 1536, 16: 3072, 32: 4096}
 METHODS = ("tri", "ar", "fixed", "adaptive", "mtp-evict", "specmoe")
 PREFETCH = ("priority", "direct", "staged", "off")
 
@@ -23,6 +25,30 @@ _SLOTS = {
 _DEPTH = {"q36": (2, 5, 12), "g4": (3, 6, 7)}
 
 
+# Private slots per layer on the 24 GiB boards. Columns are AR, Fixed,
+# EVICT, SpecMoE and TriSpec. Buffer slots are additional. EVICT keeps
+# graphs for all widths at each live batch size on Qwen.
+LARGE_METHODS = ("ar", "fixed", "mtp-evict", "specmoe", "tri")
+PRIVATE = {
+    ("q36", 16, "mmlu"):   (52, 39, 32, 39, 37),
+    ("q36", 16, "mmspec"): (48, 36, 29, 36, 34),
+    ("q36", 16, "cnn"):    (49, 37, 30, 37, 35),
+    ("q36", 32, "mmlu"):   (46, 26, 16, 26, 21),
+    ("q36", 32, "mmspec"): (43, 24, 14, 24, 19),
+    ("q36", 32, "cnn"):    (42, 22, 13, 22, 18),
+    ("g4", 16, "mmlu"):    (33, 29, 28, 29, 27),
+    ("g4", 16, "mmspec"):  (32, 28, 27, 28, 26),
+    ("g4", 16, "cnn"):     (22, 18, 17, 18, 16),
+    ("g4", 32, "mmlu"):    (27, 21, 20, 21, 17),
+    ("g4", 32, "mmspec"):  (25, 19, 18, 19, 15),
+    ("g4", 32, "cnn"):     (10,  8,  8,  8,  8),
+}
+# Sum of longest B expanded prompts plus B * (256 + 16), rounded
+# up to 256 pages. The benchmark verifies these bounds before loading.
+GEMMA_PAGES = {16: {"cnn": 26624, "mmlu": 9984, "mmspec": 9984},
+               32: {"cnn": 46592, "mmlu": 17920, "mmspec": 18944}}
+
+
 @dataclass(frozen=True)
 class Profile:
     model: str
@@ -37,12 +63,27 @@ class Profile:
     prefetch_limits: tuple[int, int, int, int] | None = None
     draft_depth: int | None = None
     specmoe_pool: str | None = None
+    private_slots: int | None = None
 
     def __post_init__(self):
         if self.model not in MODELS or self.task not in TASKS or self.method not in METHODS:
             raise ValueError("Unknown model, task or method")
-        if type(self.bs) is not int or self.bs not in PREFILL or (self.bs == 16 and self.model != "q35_122b_fp8"):
-            raise ValueError("Expected BS 1, 2, 4, 8 or (122B FP8 only) 16")
+        if type(self.bs) is not int or self.bs not in PREFILL:
+            raise ValueError("Expected BS 1, 2, 4, 8, 16 or 32")
+        fp8 = self.model == "q35_122b_fp8"
+        if fp8 and (self.task not in FP8_TASKS or self.bs > 16):
+            raise ValueError("122B FP8 supports MT-Bench, GSM8K and HumanEval up to BS16")
+        if self.bs >= 16 and not fp8:
+            if (self.model, self.bs, self.task) not in PRIVATE or self.method not in LARGE_METHODS:
+                raise ValueError("BS16/32 on BF16 requires cnn, mmlu or mmspec and ar, fixed, mtp-evict, specmoe or tri")
+            maximum = PRIVATE[self.model, self.bs, self.task][LARGE_METHODS.index(self.method)]
+            minimum = 8 if self.method in ("ar", "specmoe") else 1
+            if self.private_slots is None:
+                object.__setattr__(self, "private_slots", maximum)
+            if type(self.private_slots) is not int or not minimum <= self.private_slots <= maximum:
+                raise ValueError("Invalid private expert count")
+        elif self.private_slots is not None:
+            raise ValueError("Private slot override only used by large batches")
         if self.model == "q35_122b_fp8" and self.method in ("mtp-evict", "specmoe"):
             raise ValueError("MTP-EVICT and SpecMoE require a BF16 q36 or g4 profile")
         if self.method == "specmoe":
@@ -58,7 +99,6 @@ class Profile:
                     type(self.draft_depth) is not int or not 1 <= self.draft_depth <= limit):
                 raise ValueError(f"draft_depth needs mtp-evict or specmoe and a value in 1..{limit}")
         tri = self.method == "tri"
-        fp8 = self.model == "q35_122b_fp8"
         if self.gpu_budget_gib is not None and (
             not fp8 or type(self.gpu_budget_gib) is not int or self.gpu_budget_gib not in (40, 80)
         ):
@@ -81,6 +121,16 @@ class Profile:
                 raise ValueError(f"Invalid {name} for {self.method}")
 
     @property
+    def prefill_budget(self):
+        if self.bs == 16 and self.model != "q35_122b_fp8":
+            return 2048
+        return PREFILL[self.bs]
+
+    @property
+    def max_input(self):
+        return 1728 if self.task == "cnn" else 450
+
+    @property
     def depth(self):
         if self.draft_depth is not None:
             return self.draft_depth
@@ -90,8 +140,11 @@ class Profile:
             return 0
         if self.method == "tri":
             return 4
-        if self.model != "g4" and self.method in ("adaptive", "mtp-evict") and self.task == "mtbench":
+        if self.model != "g4" and self.method in ("adaptive", "mtp-evict") and (
+                self.task == "mtbench" or self.task in ADDITIONAL_TASKS):
             return 5
+        if self.task in ADDITIONAL_TASKS:
+            return 3 if self.model == "g4" else 2
         return _DEPTH["g4" if self.model == "g4" else "q36"][TASKS.index(self.task)]
 
     @property
@@ -106,6 +159,8 @@ class Profile:
     def slots(self):
         if self.model == "q35_122b_fp8":
             return None  # Size from the measured baseline and all four expert banks.
+        if self.bs >= 16:
+            return (512 + 40 * self.private_slots if self.model == "q36" else 256 + 30 * self.private_slots)
         group = self.method
         if group in ("fixed", "adaptive", "mtp-evict", "specmoe"):
             group = "tri" if self.model == "g4" else "long" if self.depth > 8 else "two"
@@ -114,6 +169,11 @@ class Profile:
             # Qwen captures distinct Full and reconcile graphs for each (live BS, width).
             # Above the BS4 x 6 profile, reserve 36 MiB per extra pair on the 24 GiB card.
             slots -= 6 * max(0, self.bs * (self.depth + 1) - 24)
+        if self.task == "mmspec":
+            slots -= 256 if self.model == "q36" else 140
+        if self.task == "cnn":
+            reserve = (64, 96, 128, 224) if self.model == "q36" else (48, 80, 152, 288)
+            slots -= reserve[tuple(PREFILL).index(self.bs)]
         return slots
 
     def engine_options(self, assistant=None):
@@ -130,13 +190,17 @@ class Profile:
             moe_cache_scope="per-layer-buffered", moe_cache_split="equal", moe_prefill_overlap=True,
             moe_prefill_hit_d2d=False, moe_cpu_threads=8, moe_collect_stats=True,
             expert_load="parallel" if self.model == "q36" else "serial", attention_backend="triton",
-            cache_type="naive", page_size=1, max_running_req=bs, max_extend_tokens=PREFILL[bs],
+            cache_type="naive", page_size=1, max_running_req=bs, max_extend_tokens=self.prefill_budget,
             num_token_override=bs * 768, max_seq_len_override=768,
             memory_ratio=0.90 if fp8 else 0.96,
             gpu_memory_budget_bytes=(self.gpu_budget_gib or (80 if fp8 else 24)) * 1024**3,
             cuda_graph_max_bs=bs if qwen or ar else 0,
             cuda_graph_bs=sorted({1, bs}) if qwen or ar else [],
         )
+        if self.task == "cnn":
+            options.update(num_token_override=bs * 2048, max_seq_len_override=2048)
+        if not qwen and bs >= 16:
+            options.update(num_token_override=GEMMA_PAGES[bs][self.task])
         if ar:
             return options
         if self.method == "specmoe":
@@ -153,7 +217,7 @@ class Profile:
             speculative_prefetch=tri, speculative_routed_prefill=0,
         )
         if qwen:
-            options.update(speculative_max_input_tokens=450, speculative_max_output_tokens=256,
+            options.update(speculative_max_input_tokens=self.max_input, speculative_max_output_tokens=256,
                            speculative_seed_experts=True, speculative_prompt_lookup=0)
             if self.method == "mtp-evict":
                 options.update(speculative_graph_widths=list(range(1, self.depth + 2)))
@@ -182,7 +246,7 @@ class Profile:
             raise ValueError("Engine does not match the requested batch and expert cache profile")
         if self.model == "q35_122b_fp8" and (cache.num_layers != 48 or cache.quant_format != "fp8_block"):
             raise ValueError("Expected Qwen3.5-122B-A10B with block-FP8 experts")
-        llm.prefill_budget = PREFILL[self.bs]
+        llm.prefill_budget = self.prefill_budget
         if self.method == "mtp-evict":
             if evict is None or evict.depth != self.depth or evict.max_bs != self.bs:
                 raise ValueError("Supply an EVICT policy matching the draft depth and concurrency")

@@ -381,7 +381,15 @@ def _naive_swa_num_tokens(config) -> int:
         # plus its speculative tail. A batch-wide prefill budget per request
         # would reserve unreachable pages at the expense of graph storage.
         width = min(width, align_ceil(config.max_seq_len + config.decode_rows_per_req + 1, 32))
-    return (config.max_running_req + 1) * width
+    count = (config.max_running_req + 1) * width
+    # In this offline naive pool every live sliding-window page maps to
+    # a distinct full page. No retained prefixes. Keep the sentinel.
+    if (config.max_running_req in (16, 32) and config.page_size == 1
+            and config.cache_type == "naive" and getattr(config, "num_page_override", None)
+            and getattr(config, "moe_cache_scope", None) == "per-layer-buffered"
+            and getattr(config, "offline_mode", False)):
+        count = min(count, config.num_page_override + 1)
+    return count
 
 
 def _swa_per_req_swa_floor(config) -> int:

@@ -1551,7 +1551,7 @@ class Engine:
 
     def forward_batch(self, batch: Batch, args: BatchSamplingArgs) -> ForwardOutput:
         assert torch.cuda.current_stream() == self.stream
-        if batch.mm_gather_plan:
+        if batch.mm_gather_plan and not hasattr(batch, "joint_output"):
             self._run_mm_encoder(batch)
         spec_prefill = self.spec is not None and batch.is_prefill
         if hasattr(batch, "joint_output"):

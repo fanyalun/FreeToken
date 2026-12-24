@@ -7,7 +7,12 @@ Run from the repo root with `PYTHONPATH=python:.`, pinned to one GPU
 Preview the main configuration with `python benchmarks/bench_trispec.py --model q36 --dry-run`.
 Select `--model q35_122b_fp8` for Qwen3.5-122B-A10B-FP8 on one 80 GiB GPU with a memory ratio of 0.90.
 This profile also supports `--gpu-budget-gib 40` and `--bs 16`.
-Use `--method ar|fixed|adaptive` for the three baselines.
+On Qwen3.6 and Gemma 4, choose `--method ar|fixed|adaptive|mtp-evict|specmoe|tri`.
+The default SpecMoE variant uses four serial drafts over resident experts.
+
+**`prepare_trispec.py`** builds the 64-request CNN/DailyMail, MMLU-Pro and
+MMSpec panels from local test splits. See the [BS1 through BS32 sweep](../docs/speculative_execution.md#cnndailymail-mmlu-pro-and-mmspec)
+for model paths, supported methods, image handling and output metrics.
 
 **`calibrate_trispec.py`** compares prefetch policies and quotas on separate screening
 and confirmation prompts. See [122B FP8 prefetch calibration](../docs/speculative_execution.md#122b-fp8-prefetch-calibration)
